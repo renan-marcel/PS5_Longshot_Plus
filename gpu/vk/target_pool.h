@@ -12,7 +12,7 @@
 namespace mkwvk::target_pool {
 
 #ifdef __PROSPERO__
-inline constexpr uint64_t kMinMB = 192, kMaxMB = 256;
+inline constexpr uint64_t kMinMB = 96, kMaxMB = 128;
 #else
 inline constexpr uint64_t kMinMB = 256, kMaxMB = 768;
 #endif

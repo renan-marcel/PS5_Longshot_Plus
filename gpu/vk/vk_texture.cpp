@@ -5141,10 +5141,10 @@ void texture_frame(uint64_t completed) {
         // (total_bytes can have drifted below the textures' sum (destroy_later clamps it): the chosen ones' bytes past it mean the
         // budget is met, not a wrapped difference that never is)
         const bool budget_met = !sweep && !by_hold && (pending_bytes >= total_bytes || total_bytes - pending_bytes <= budget / 8 * 7);
-        const bool emergency_met = !ps5_emergency || pending_bytes >= ps5_emergency_goal || ps5_emergency_evicted >= 32;
+        const bool emergency_met = !ps5_emergency || pending_bytes >= ps5_emergency_goal || ps5_emergency_evicted >= 256;
         if ((budget_met && emergency_met) ||
             (!ps5_emergency && frame_no - last < need_dead) ||
-            (ps5_emergency && frame_no - last < 15))
+            (ps5_emergency && frame_no - last < 6))
             break;
         const bool shifted = drawn_over_shifted(tex);
         if (!ps5_emergency && frame_no - last < need_unused && !shifted) continue;   // (younger: only a dead transient target goes)
