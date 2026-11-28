@@ -1,4 +1,5 @@
 #include "../../gpu/vk/zone_boost.h"
+#include "mem_arena/ps5_dm_pool.h"
 /* PS5: the Win32 calls host/posix/win32_posix.c leaves to the console (host/ps5/win32_ps5.h): memory, thread and fiber
    stacks, futexes, modules and the process's exit. Built into the PS5 executable only (ps5/build.py).
 
@@ -71,6 +72,7 @@ enum { U_RESERVED = 0, U_COMMITTED = 1 };
 static uint8_t *unit_state;                   /* GUEST_UNITS bytes, made with the reservation */
 static uint8_t *unit_ahead;                   /* (HOS_PS5_ZERO_SCAN) 1: backed by hos_ps5_commit_now, not by a touch */
 static int64_t *unit_phys;                    /* a committed unit's direct memory (for its decommit) */
+static uint64_t *unit_dm_handle;              /* (LONGSHOT_DM_OFFSET_ALLOCATOR) ps5_dm_pool handle per unit */
 static int64_t *free_units;                   /* direct memory of decommitted units, taken first by the next commits */
 static size_t free_count, free_cap;
 static int window_reserved;
@@ -81,6 +83,15 @@ static uint64_t reused_bytes, decommitted_bytes;   /* (window_lock: commits take
 static size_t g_free_units_bytes;
 static uint64_t g_released_dm_bytes;
 static uint64_t g_trim_runs;
+
+static int dm_offset_allocator_on(void) {
+    static int cached = -1;
+    if (cached == -1) {
+        const char *e = getenv("LONGSHOT_DM_OFFSET_ALLOCATOR");
+        cached = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
 
 static int free_units_keep_mb(void) {
     static int cached = -2;
@@ -119,6 +130,10 @@ static int reserve_window(void) {
     unit_state = calloc(GUEST_UNITS, 1);
     unit_phys = calloc(GUEST_UNITS, sizeof *unit_phys);
     if (!unit_state || !unit_phys) return 0;
+    if (dm_offset_allocator_on()) {
+        unit_dm_handle = calloc(GUEST_UNITS, sizeof *unit_dm_handle);
+        if (!unit_dm_handle) return 0;
+    }
     for (uintptr_t at = HOS_PS5_GUEST_LO; at < HOS_PS5_GUEST_HI; at += PIECE) {
         const int r = ps5_vrange_reserve_at((void *)at, PIECE);
         if (r) {
@@ -197,8 +212,24 @@ static int commit_units(uintptr_t lo, uintptr_t hi) {
         uint64_t need = (run - u) * UNIT;
         while (need) {
             uint64_t got = 0;
-            int64_t phys;
-            if (free_count) {   /* (decommitted units' memory, again: as many as lie one after another, in one mapping; a run
+            int64_t phys = -1;
+            uint64_t dm_handle = 0;
+            if (dm_offset_allocator_on()) {
+                dm_alloc_t da = {0, 0};
+                const uint64_t large_thresh = 2ULL << 20;
+                uint64_t ask = (need >= large_thresh) ? (need & ~(large_thresh - 1)) : UNIT;
+                int rc = ps5_dm_pool_alloc(ask, &da);
+                if (rc != 0 && ask > UNIT) {
+                    ask = UNIT;
+                    rc = ps5_dm_pool_alloc(ask, &da);
+                }
+                if (rc != 0) return 0;
+                phys = (int64_t)da.phys_addr;
+                dm_handle = da.handle;
+                got = ask;
+                if ((dm_handle & (1ULL << 63)) == 0)
+                    __atomic_add_fetch(&reused_bytes, got, __ATOMIC_RELAXED);
+            } else if (free_count) {   /* (decommitted units' memory, again: as many as lie one after another, in one mapping; a run
                                    was pushed lowest first, so it comes off the top highest first) */
                 uint64_t k = 1;
                 while (k < need / UNIT && k < free_count && free_units[free_count - 1 - k] == free_units[free_count - k] - (int64_t)UNIT) k++;
@@ -215,12 +246,15 @@ static int commit_units(uintptr_t lo, uintptr_t hi) {
             const int how = ps5_map_zeroed(want, got, phys, zero_first_on(), guest_map, guest_unmap, zero_wait, &r);
             commit_maps++, commit_late += how == 2;
             if (!how) {
+                if (dm_offset_allocator_on())
+                    ps5_dm_pool_free((dm_alloc_t){(off_t)phys, dm_handle}, got);
                 hos_ps5_klog_now("[ps5] guest commit: mapping %#llx+%#llx failed (%#x)", (unsigned long long)(uintptr_t)want,
                                  (unsigned long long)got, (unsigned)r);
                 return 0;
             }
             for (uint64_t k = 0; k < got / UNIT; k++) {
                 unit_phys[u + k] = phys + (int64_t)(k * UNIT);
+                if (unit_dm_handle) unit_dm_handle[u + k] = dm_handle;
                 __atomic_store_n(&unit_state[u + k], U_COMMITTED, __ATOMIC_RELEASE);
             }
             committed_bytes += got;
@@ -282,13 +316,14 @@ int hos_ps5_decommit(void *addr, size_t size) {
        45 while a scene was up, and the game stood still for 1.8 s whenever it gave a large region back) */
     const double t0 = now_ms();
     uint64_t units = 0;
+    const int use_oa = dm_offset_allocator_on();
     pthread_mutex_lock(&window_lock);
     for (uintptr_t at = ulo; at < uhi;) {
         uint64_t u = (at - HOS_PS5_GUEST_LO) / UNIT;
         if (unit_state[u] != U_COMMITTED) { at += UNIT; continue; }
         uint64_t n = 1;
         while (at + n * UNIT < uhi && unit_state[u + n] == U_COMMITTED) n++;
-        if (free_count + n > free_cap) {
+        if (!use_oa && free_count + n > free_cap) {
             size_t cap = free_cap ? free_cap * 2 : 65536;
             while (cap < free_count + n) cap *= 2;
             int64_t *grown = realloc(free_units, cap * sizeof *grown);
@@ -304,18 +339,30 @@ int hos_ps5_decommit(void *addr, size_t size) {
             at += n * UNIT;
             continue;   /* (their memory is lost to the game; the units read as reserved and are backed afresh if touched) */
         }
-        for (uint64_t k = 0; k < n; k++) free_units[free_count++] = unit_phys[u + k];
-        __atomic_store_n(&g_free_units_bytes, free_count * UNIT, __ATOMIC_RELAXED);
+        if (use_oa) {
+            for (uint64_t k = 0; k < n; k++)
+                ps5_dm_pool_free((dm_alloc_t){(off_t)unit_phys[u + k], unit_dm_handle[u + k]}, UNIT);
+        } else {
+            for (uint64_t k = 0; k < n; k++) free_units[free_count++] = unit_phys[u + k];
+            __atomic_store_n(&g_free_units_bytes, free_count * UNIT, __ATOMIC_RELAXED);
+        }
         committed_bytes -= n * UNIT;
         __atomic_add_fetch(&decommitted_bytes, n * UNIT, __ATOMIC_RELAXED);
         units += n;
         at += n * UNIT;
     }
-    const size_t retained = free_count * UNIT;
+    size_t retained = free_count * UNIT;
     pthread_mutex_unlock(&window_lock);
     if (now_ms() - t0 >= 20) hos_ps5_klog_now("[ps5] guest decommit: %llu MiB given back in %.0f ms", (unsigned long long)(units * UNIT >> 20), now_ms() - t0);
     const int keep_mb = free_units_keep_mb();
-    if (keep_mb >= 0) {
+    if (use_oa) {
+        dm_pool_stats_t st;
+        ps5_dm_pool_stats(&st);
+        retained = st.small_slabs_bytes - st.small_used_bytes;
+        const size_t keep_bytes = (keep_mb >= 0) ? ((size_t)keep_mb << 20) : (32ULL << 20);
+        if (retained > keep_bytes + (16ULL << 20))
+            hos_ps5_trim_free_units(keep_bytes);
+    } else if (keep_mb >= 0) {
         const size_t keep_bytes = (size_t)keep_mb << 20;
         if (retained > keep_bytes + (16ULL << 20))
             hos_ps5_trim_free_units(keep_bytes);
@@ -341,6 +388,15 @@ static int cmp_run_desc(const void *a, const void *b) {
 }
 
 size_t hos_ps5_trim_free_units(size_t keep_bytes) {
+    if (dm_offset_allocator_on()) {
+        const size_t keep_slabs = (keep_bytes > 0) ? 1u : 0u;
+        const size_t released = ps5_dm_pool_trim(keep_slabs);
+        if (released > 0) {
+            __atomic_add_fetch(&g_released_dm_bytes, (uint64_t)released, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_trim_runs, (uint64_t)(released / (8ULL << 20)), __ATOMIC_RELAXED);
+        }
+        return released;
+    }
     const int keep_mb = free_units_keep_mb();
     if (keep_mb < 0) return 0;
     if (keep_bytes == (size_t)-1) keep_bytes = (size_t)keep_mb << 20;
@@ -434,6 +490,13 @@ size_t hos_ps5_trim_free_units(size_t keep_bytes) {
 }
 
 void hos_ps5_free_units_stats(size_t *out_retained_bytes, uint64_t *out_released_bytes) {
+    if (dm_offset_allocator_on()) {
+        dm_pool_stats_t st;
+        ps5_dm_pool_stats(&st);
+        if (out_retained_bytes) *out_retained_bytes = st.small_slabs_bytes - st.small_used_bytes;
+        if (out_released_bytes) *out_released_bytes = st.released_slabs_bytes;
+        return;
+    }
     if (out_retained_bytes) *out_retained_bytes = __atomic_load_n(&g_free_units_bytes, __ATOMIC_RELAXED);
     if (out_released_bytes) *out_released_bytes = __atomic_load_n(&g_released_dm_bytes, __ATOMIC_RELAXED);
 }
@@ -1499,10 +1562,21 @@ static void mem_write(const char *why, uint64_t room, uint64_t started_ms) {
         uint64_t released_dm = 0;
         hos_ps5_free_units_stats(&retained_dm, &released_dm);
         const uint64_t trim_runs = __atomic_load_n(&g_trim_runs, __ATOMIC_RELAXED);
-        snprintf(line, sizeof line, "pool reused_mb=%llu decommitted_mb=%llu free_units_mb=%zu released_dm_mb=%llu trim_runs=%llu frames=%lld slow_frames=%lld worst_ms=%.1f",
-                 (unsigned long long)(reused >> 20), (unsigned long long)(given >> 20),
-                 retained_dm >> 20, (unsigned long long)(released_dm >> 20), (unsigned long long)trim_runs,
-                 (long long)frames, (long long)slow, worst);
+        if (dm_offset_allocator_on()) {
+            dm_pool_stats_t dm_st;
+            ps5_dm_pool_stats(&dm_st);
+            snprintf(line, sizeof line, "pool reused_mb=%llu decommitted_mb=%llu free_units_mb=%zu released_dm_mb=%llu trim_runs=%llu dm_slabs=%zu dm_slabs_mb=%zu dm_slabs_used_mb=%zu dm_released_slabs_mb=%llu frames=%lld slow_frames=%lld worst_ms=%.1f",
+                     (unsigned long long)(reused >> 20), (unsigned long long)(given >> 20),
+                     retained_dm >> 20, (unsigned long long)(released_dm >> 20), (unsigned long long)trim_runs,
+                     dm_st.small_slabs_count, dm_st.small_slabs_bytes >> 20, dm_st.small_used_bytes >> 20,
+                     (unsigned long long)(dm_st.released_slabs_bytes >> 20),
+                     (long long)frames, (long long)slow, worst);
+        } else {
+            snprintf(line, sizeof line, "pool reused_mb=%llu decommitted_mb=%llu free_units_mb=%zu released_dm_mb=%llu trim_runs=%llu frames=%lld slow_frames=%lld worst_ms=%.1f",
+                     (unsigned long long)(reused >> 20), (unsigned long long)(given >> 20),
+                     retained_dm >> 20, (unsigned long long)(released_dm >> 20), (unsigned long long)trim_runs,
+                     (long long)frames, (long long)slow, worst);
+        }
         hos_ps5_logfile("memory.txt", line);
         int hos_oot_heap_line(char *out, size_t cap), hos_oot_heap_top(char *out, size_t cap, int k);   /* (host/oot_heap_give_back.c) */
         if (hos_oot_heap_line(line, sizeof line) > 0) hos_ps5_logfile("memory.txt", line);
@@ -1672,9 +1746,17 @@ static void *cpu_meter(void *unused) {
                keeps without using it (the units a decommit left, the rest of its current block)) */
             uint64_t pieces = 0;
             const uint64_t room = direct_room_now(&pieces), total = sceKernelGetDirectMemorySize();
-            pthread_mutex_lock(&window_lock);
-            const uint64_t kept = (uint64_t)free_count * UNIT, ahead = (uint64_t)(block_end - block_next);
-            pthread_mutex_unlock(&window_lock);
+            uint64_t kept = 0, ahead = 0;
+            if (dm_offset_allocator_on()) {
+                dm_pool_stats_t dm_st;
+                ps5_dm_pool_stats(&dm_st);
+                kept = dm_st.small_slabs_bytes - dm_st.small_used_bytes;
+            } else {
+                pthread_mutex_lock(&window_lock);
+                kept = (uint64_t)free_count * UNIT;
+                ahead = (uint64_t)(block_end - block_next);
+                pthread_mutex_unlock(&window_lock);
+            }
             if (getenv("HOS_PS5_ZERO_SCAN")) {
                 const double z0 = now_ms();
                 uint64_t ahead = 0;

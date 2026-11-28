@@ -4948,7 +4948,11 @@ bool mirror_make(Pool& pool) {
         const uint64_t n = p->hi - p->lo;
         // (longshot: RX_VK_MIRROR_TIGHT=1, none while VRAM is 90% full. Off: 8 GB cards sit there all the time, and without their mirrors
         // the GPU read game memory over PCIe)
+#ifdef __PROSPERO__
+        static const bool tight_rule = getenv("RX_VK_MIRROR_TIGHT") ? env_on("RX_VK_MIRROR_TIGHT") : true;
+#else
         static const bool tight_rule = env_on("RX_VK_MIRROR_TIGHT");
+#endif
         uint64_t used = 0, allowed = 0;
         const bool tight = tight_rule && vram_usage(&used, &allowed) && allowed && used > allowed / 100 * 90;
         // (longshot, RX_VK_MIRROR_SPARSE) memory only for the blocks a game pool is in: what it takes is theirs

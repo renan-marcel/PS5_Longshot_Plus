@@ -23,7 +23,13 @@ inline bool pressed(uint64_t used, uint64_t allowed) { return allowed && used > 
 
 /// The free space in the textures' pool from which a run starts: RX_VK_COMPACT_MB (512), 192 MB while pressed. The cache grows
 /// into what a run gave back while the next one waits: under a 9.8 GB allowance the count reached 10.2 GB with 1.1-1.6 GB free
-inline uint64_t run_from(uint64_t min_free, bool is_pressed) { return is_pressed ? std::min<uint64_t>(min_free, 192ull << 20) : min_free; }
+inline uint64_t run_from(uint64_t min_free, bool is_pressed) {
+#ifdef __PROSPERO__
+    return is_pressed ? std::min<uint64_t>(min_free, 64ull << 20) : min_free;
+#else
+    return is_pressed ? std::min<uint64_t>(min_free, 192ull << 20) : min_free;
+#endif
+}
 
 /// The blocks a pool starts with (#2438: each block made in play is a vkAllocateMemory on the replay thread, ~170 ms on AMD's
 /// Windows driver): 15% of the card's memory, 2 to 24, in the pool the sampled textures are made in (holds_textures) and in no
@@ -84,7 +90,13 @@ inline uint64_t short_excess(uint64_t used, uint64_t count_line) {
 }
 
 /// The presents between the end of a run and the next look
-inline uint64_t rest(bool is_pressed) { return is_pressed ? 120 : 600; }
+inline uint64_t rest(bool is_pressed) {
+#ifdef __PROSPERO__
+    return is_pressed ? 30 : 600;
+#else
+    return is_pressed ? 120 : 600;
+#endif
+}
 
 /// The free space the texture budget takes off the driver's count: the textures' pool's alone, which a run gives back. What the
 /// other blocks hold free (the render targets', the buffers') stays in the count and no texture can take it; taken off as well,

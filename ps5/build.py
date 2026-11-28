@@ -102,8 +102,10 @@ def jobs_for(rt64, gen_dir):
     out += [(s, os.path.join(OUT, "obj", "game_" + os.path.basename(s)[:-2] + ".o"), game_fl, game_digest) for s in game]
 
     # the runtime: host/ as Linux builds it, without SDL's loader (host/ps5/hos_sdl_ps5.c) and the Linux-only files
-    host_digest = tree_digest(HOST, rt64, GEN) + tree_digest(os.path.join(VK), ext=("vk_api.h", "dlss_math.h"))
-    host_fl = COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-I" + HOST, "-I" + rt64, "-I" + GEN, "-O2", "-mcx16", "-DA64_POLLING",
+    host_digest = tree_digest(HOST, rt64, GEN) + tree_digest(os.path.join(VK), ext=("vk_api.h", "dlss_math.h")) + \
+        tree_digest(os.path.join(ROOT, "libs", "mem_arena", "include"))
+    host_fl = COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-I" + HOST, "-I" + rt64, "-I" + GEN,
+                        "-I" + os.path.join(ROOT, "libs", "mem_arena", "include"), "-O2", "-mcx16", "-DA64_POLLING",
                         "-DA64_WRITE_TRACK", "-I" + os.path.join(OPUS, "include"), "-I" + os.path.join(FFMPEG, "include"),
                         "-I" + os.path.join(DEPS, "zstd", "include"),
                         "-I" + os.path.join(pkg("vulkanheaders", "v1.4.345"), "include"),
@@ -192,10 +194,16 @@ def jobs_for(rt64, gen_dir):
                 vfl + ["-include", os.path.join(VK, "vk_loader.h"), "-I" + os.path.join(VK, "fsr4")], vk_digest))
     # mem_arena PS5 backend (libs/mem_arena/src/os_mem_ps5.cpp) for LONGSHOT_ZONE_SCRATCH_ARENA
     mem_arena_inc = os.path.join(ROOT, "libs", "mem_arena", "include")
+    mem_arena_oa = os.path.join(ROOT, "libs", "mem_arena", "third_party", "offset_allocator")
+    mem_arena_fl = COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-std=c++20", "-O2", "-DNDEBUG",
+                             "-I" + mem_arena_inc, "-I" + mem_arena_oa]
+    mem_arena_digest = tree_digest(mem_arena_inc) + tree_digest(mem_arena_oa)
     out.append((os.path.join(ROOT, "libs", "mem_arena", "src", "os_mem_ps5.cpp"),
-                os.path.join(OUT, "obj", "mem_arena_os_mem_ps5.o"),
-                COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-std=c++20", "-O2", "-DNDEBUG", "-I" + mem_arena_inc],
-                tree_digest(mem_arena_inc)))
+                os.path.join(OUT, "obj", "mem_arena_os_mem_ps5.o"), mem_arena_fl, mem_arena_digest))
+    out.append((os.path.join(ROOT, "libs", "mem_arena", "src", "ps5_dm_pool.cpp"),
+                os.path.join(OUT, "obj", "mem_arena_ps5_dm_pool.o"), mem_arena_fl, mem_arena_digest))
+    out.append((os.path.join(mem_arena_oa, "offsetAllocator.cpp"),
+                os.path.join(OUT, "obj", "mem_arena_offset_allocator.o"), mem_arena_fl, mem_arena_digest))
     if HAS_MIHAWKGEN:   # (its Vulkan calls through the back end's loaded pointers: vk_loader.h, as every unit of gpu/vk)
         mfl = vfl + ["-include", os.path.join(VK, "vk_loader.h"), "-I" + os.path.join(MIHAWKGEN, "framegen", "include"),
                      "-I" + os.path.join(MIHAWKGEN, "framegen", "src")]

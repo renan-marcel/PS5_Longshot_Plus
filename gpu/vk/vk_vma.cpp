@@ -34,7 +34,11 @@ bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
     ci.instance = dev.instance;
     ci.vulkanApiVersion = VK_API_VERSION_1_3;
     ci.pVulkanFunctions = &f;
+#ifdef __PROSPERO__
+    ci.preferredLargeHeapBlockSize = 16ull << 20;   // (PS5: 16 MB blocks to halve stranded slack in buffer/heap blocks)
+#else
     ci.preferredLargeHeapBlockSize = 64ull << 20;   // (64 MB blocks: Eglantine found 256 MB ones wasted VRAM)
+#endif
     return vmaCreateAllocator(&ci, &vma) == VK_SUCCESS;
 }
 
@@ -50,7 +54,7 @@ bool image_pool_tried = false;
 // once empty: as textures were made smaller for lack of memory, 536 MB stayed free inside the 128 MB blocks (10 blocks
 // 1280 MB for 744 MB of images) while the game's next page found none, leaving Hyrule Castle Town)
 #ifdef __PROSPERO__
-constexpr unsigned kImageBlockMb = 32;
+constexpr unsigned kImageBlockMb = 16;
 #else
 constexpr unsigned kImageBlockMb = 128;
 #endif
@@ -236,9 +240,11 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
     // moment the image does. In Hyrule Field 466 MB was free inside the blocks (640 MB of them for 382 MB of images, 416 for
     // 208 MB of render targets) while the game's next page found none; smaller images stay in the blocks, a memory object
     // each would be thousands)
-    if (!dedicated && (uint64_t)ci.extent.width * ci.extent.height * ci.extent.depth * ci.arrayLayers >= (256u << 10) &&
-        hos_ps5_direct_room() < ps5_tex_reserve())
-        dedicated = true;
+    if (!dedicated && (uint64_t)ci.extent.width * ci.extent.height * ci.extent.depth * ci.arrayLayers >= (256u << 10)) {
+        uint64_t used = 0, allowed = 0;
+        if (hos_ps5_direct_room() < ps5_tex_reserve() || (vram_usage(&used, &allowed) && allowed && used > allowed))
+            dedicated = true;
+    }
 #endif
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;

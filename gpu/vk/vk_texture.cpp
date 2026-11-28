@@ -5124,9 +5124,12 @@ void texture_frame(uint64_t completed) {
         }
 #ifdef __PROSPERO__
     const uint64_t ps5_room_now = hos_ps5_direct_room();
-    const bool ps5_emergency = ps5_room_now < (1152ULL << 20);
+    const bool ps5_emergency = ps5_room_now < std::max<uint64_t>(1152ULL << 20, ps5_tex_reserve()) || (known && allowed && used > allowed);
     const bool ps5_critical = ps5_room_now < (512ULL << 20);
-    const uint64_t ps5_emergency_goal = ps5_emergency ? ((1408ULL << 20) - ps5_room_now) : 0;
+    const uint64_t ps5_emergency_goal = ps5_emergency
+        ? std::max<uint64_t>(ps5_room_now < (1408ULL << 20) ? ((1408ULL << 20) - ps5_room_now) : 0,
+                             (known && allowed && used > allowed) ? (used - allowed) : 0)
+        : 0;
     size_t ps5_emergency_evicted = 0;
 #else
     const bool ps5_emergency = false;
