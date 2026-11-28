@@ -10,7 +10,7 @@ namespace {
 
 constexpr size_t kUnitBytes = 64u * 1024u;
 constexpr size_t kLargeThresh = 2u * 1024u * 1024u;
-constexpr size_t kSlabBytes = 32u * 1024u * 1024u;
+constexpr size_t kSlabBytes = 8u * 1024u * 1024u;
 constexpr size_t kSlabUnits = kSlabBytes / kUnitBytes;
 constexpr uint64_t kLargeFlag = 1ULL << 63;
 

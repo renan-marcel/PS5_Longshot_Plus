@@ -19,11 +19,11 @@ namespace {
 
 constexpr size_t DM_UNIT_BYTES = 64u * 1024u;
 constexpr size_t DM_LARGE_THRESH = 2u * 1024u * 1024u;
-constexpr size_t DM_SLAB_BYTES = 32u * 1024u * 1024u;
+constexpr size_t DM_SLAB_BYTES = 8u * 1024u * 1024u;
 constexpr uint32_t DM_SLAB_UNITS = static_cast<uint32_t>(DM_SLAB_BYTES / DM_UNIT_BYTES);
 constexpr uint32_t DM_SLAB_MAX_ALLOCS = 1024u;
 constexpr uint64_t DM_LARGE_FLAG = 1ULL << 63;
-constexpr size_t DM_MAX_SLAB_SLOTS = 512u; /* 512 * 32 MiB = 16 GiB (full PS5 physical RAM) */
+constexpr size_t DM_MAX_SLAB_SLOTS = 2048u; /* 2048 * 8 MiB = 16 GiB (full PS5 physical RAM) */
 
 size_t align_up(size_t value, size_t align) noexcept {
     return (value + align - 1u) & ~(align - 1u);
