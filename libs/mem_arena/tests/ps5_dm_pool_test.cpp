@@ -10,7 +10,7 @@ namespace {
 
 constexpr size_t kUnitBytes = 64u * 1024u;
 constexpr size_t kLargeThresh = 2u * 1024u * 1024u;
-constexpr size_t kSlabBytes = 8u * 1024u * 1024u;
+constexpr size_t kSlabBytes = 2u * 1024u * 1024u;
 constexpr size_t kSlabUnits = kSlabBytes / kUnitBytes;
 constexpr uint64_t kLargeFlag = 1ULL << 63;
 
@@ -107,9 +107,9 @@ bool coalescing_inside_slab() {
 }
 
 bool fill_policy_prefers_fuller_slab() {
-    // Fill slab 0 completely with 1 MiB blocks (32 blocks), then spill to slab 1.
-    constexpr size_t kBlockBytes = 1024u * 1024u; // 16 units
-    constexpr size_t kBlocksPerSlab = kSlabBytes / kBlockBytes; // 32
+    // Fill slab 0 completely with 256 KiB blocks (8 blocks), then spill to slab 1.
+    constexpr size_t kBlockBytes = 256u * 1024u; // 4 units
+    constexpr size_t kBlocksPerSlab = kSlabBytes / kBlockBytes; // 8
 
     std::vector<dm_alloc_t> slab0(kBlocksPerSlab);
     for (size_t i = 0; i < kBlocksPerSlab; ++i) {
@@ -158,7 +158,7 @@ bool fill_policy_prefers_fuller_slab() {
 }
 
 bool trim_keep_and_inactive_slot_reuse() {
-    constexpr size_t kBlockBytes = 1024u * 1024u;
+    constexpr size_t kBlockBytes = 256u * 1024u;
     constexpr size_t kBlocksPerSlab = kSlabBytes / kBlockBytes;
 
     // Allocate across 3 slabs: slab 0 (full), slab 1 (full), slab 2 (1 block).

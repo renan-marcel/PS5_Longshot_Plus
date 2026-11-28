@@ -393,7 +393,7 @@ size_t hos_ps5_trim_free_units(size_t keep_bytes) {
         const size_t released = ps5_dm_pool_trim(keep_slabs);
         if (released > 0) {
             __atomic_add_fetch(&g_released_dm_bytes, (uint64_t)released, __ATOMIC_RELAXED);
-            __atomic_add_fetch(&g_trim_runs, (uint64_t)(released / (8ULL << 20)), __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_trim_runs, (uint64_t)(released / (2ULL << 20)), __ATOMIC_RELAXED);
         }
         return released;
     }
