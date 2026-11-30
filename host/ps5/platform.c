@@ -243,6 +243,18 @@ pad_open(void)
    return opened;
 }
 
+int
+pad_initial_user_id(void)
+{
+   if (pad_service && pad_states[0].user >= 0)
+      return pad_states[0].user;
+   (void)sceUserServiceInitialize(NULL);
+   int32_t user = -1;
+   if (sceUserServiceGetInitialUser(&user) < 0)
+      return -1;
+   return user;
+}
+
 static float
 stick(uint8_t value)
 {

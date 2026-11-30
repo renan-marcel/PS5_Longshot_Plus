@@ -71,6 +71,7 @@ int hos_sdl_mic_available(void *mic);                    /* bytes ready */
 int hos_sdl_mic_read(void *mic, void *dst, int bytes);   /* bytes read */
 void hos_sdl_mic_clear(void *mic);
 void hos_sdl_mic_close(void *mic);
+int hos_sdl_mic_status(void *mic);   /* 1 active, 0 muted/unavailable, -1 disconnected/error */
 
 /* ---- controllers (the button and axis numbers are both's: SDL3's SOUTH, EAST, WEST, NORTH are SDL2's A, B, X, Y) ---- */
 int hos_sdl_pads_list(int32_t *ids, int *opens, int max);   /* the ids of those SDL knows, and what opens each */
