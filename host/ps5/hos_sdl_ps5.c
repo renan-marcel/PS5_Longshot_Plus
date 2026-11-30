@@ -228,10 +228,10 @@ static void ps5_mic_drain_locked(struct ps5_mic_handle *h) {
         if (h->silent_state) continue;
         const size_t out_n = ps5_mic_resample(
             &h->resampler, raw, (size_t)n, h->hw_rate, (unsigned)h->freq, resampled, 2048);
-        /* DualSense AudioIn returns unboosted raw ADC levels; apply +12 dB (4x) saturated gain
-         * so normal voice/humming reaches the ocarina pitch detector's amplitude threshold. */
+        /* DualSense AudioIn returns unboosted raw ADC levels; apply +6 dB (2x) saturated gain
+         * so voice/humming reaches the ocarina threshold without clipping. */
         for (size_t i = 0; i < out_n; i++) {
-            int32_t v = (int32_t)resampled[i] * 4;
+            int32_t v = (int32_t)resampled[i] * 2;
             if (v > 32767) v = 32767;
             else if (v < -32768) v = -32768;
             resampled[i] = (int16_t)v;
