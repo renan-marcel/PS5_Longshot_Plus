@@ -79,8 +79,8 @@ def main():
     need("uint8_t tier = 0;" in (ROOT / "gpu/vk/vk_texture.h").read_text(encoding="utf-8"), "Texture has its tier")
     pipe = (ROOT / "ps5/builder/pipeline.py").read_text(encoding="utf-8")
     base = pipe[pipe.index('"base": {'):pipe.index('"pro": {')]
-    need('RX_VK_TEX_ROOMY_DIM' not in base and '"RX_VK_TEX_MAX_DIM": "512"' in base and '"HOS_PS5_MEM_FLOOR_MB": "400"' in base,
-         "the PS5 / PS5 Slim profile: 512 always (a base console panicked at 1024), the floor at 400 MiB")
+    need('RX_VK_TEX_ROOMY_DIM' not in base and '"RX_VK_TEX_MAX_DIM": "256"' in base and '"HOS_PS5_MEM_FLOOR_MB": "256"' in base,
+         "the PS5 / PS5 Slim profile: 256 max dim and 256 MiB floor with OffsetAllocator")
     print("PASS: the texture size follows the free memory, with hysteresis, both ways")
 
 
