@@ -498,6 +498,7 @@ def link(kit, info, work, objects, lld, nm):
     elf = os.path.join(out, "llvm-pie.elf")
     stubs = [os.path.join(kit, "lib", "stubs", n) for n in ("libSceAgc.so", "libSceAgcDriver.so")]
     sdk_lib = os.path.join(kit, "sdk", "target", "lib")
+    platform_lib = [os.path.join(sdk_lib, "libps5platform.a")] if os.path.exists(os.path.join(sdk_lib, "libps5platform.a")) else []
     args = (["-m", "elf_x86_64", "-pie", "--eh-frame-hdr", "-z", "max-page-size=0x4000", "-mllvm", "-emulated-tls"] +
             [place(a) for a in lk["script"]] + [place(a) for a in lk["flags"]] +
             ["--version-script", os.path.join(kit, "link", "native", "app-symbols.map"),
@@ -505,7 +506,7 @@ def link(kit, info, work, objects, lld, nm):
              "-Map=" + os.path.join(out, "longshot.map"), "-o", elf, os.path.join(kit, "obj", "app_crt.o")] +
             [os.path.join(kit, "obj", n) for n in info["objects"]] + sorted(objects) +
             [os.path.join(kit, "lib", n) for n in ("libavcodec.a", "libswscale.a", "libavutil.a", "libdav1d.a", "libzstd.a")] +
-            stubs + [place(a) for a in lk["inputs"]] + ["--as-needed"] +
+            stubs + [place(a) for a in lk["inputs"]] + platform_lib + ["--as-needed"] +
             sorted(os.path.join(sdk_lib, f) for f in os.listdir(sdk_lib) if f.endswith(".so")) + ["--hash-style=gnu"])
     t0 = time.time()
     run([lld, rsp(os.path.join(out, "link.rsp"), args)], what="the link")

@@ -59,6 +59,8 @@ struct pad {
 /* Open player 0's pad (the first user's), and every other signed-in user's;
  * false (and no input for player 0) when there is none. */
 bool pad_open(void);
+/* The user who started the title, or -1 if unavailable. */
+int pad_initial_user_id(void);
 /* Read every player's controller; *pad is player 0's. Call once a frame. */
 void pad_poll(struct pad *pad);
 /* The players whose controller reported itself connected, a bit each (bit 0 is

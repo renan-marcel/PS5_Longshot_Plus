@@ -49,6 +49,7 @@ link() {
     "$root/.local/ps5-deps/zstd/lib/libzstd.a" \
     "$work/link/stubs/libSceAgc.so" "$work/link/stubs/libSceAgcDriver.so" \
     "${radv_link_inputs[@]}" \
+    "$sdk/target/lib/libps5platform.a" \
     --as-needed "$sdk"/target/lib/*.so
 }
 link

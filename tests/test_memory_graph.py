@@ -28,7 +28,7 @@ def main():
     fps = (ROOT / "gpu/vk/vk_fps.cpp").read_text(encoding="utf-8")
     options = (ROOT / "gpu/vk/vk_menu.h").read_text(encoding="utf-8")
 
-    need(re.search(r"#define MKWVK_API_VERSION 27\b", api), "the memory callback needs API version 27")
+    need(re.search(r"#define MKWVK_API_VERSION 28\b", api), "the memory callback needs API version 28")
     need(re.search(r"int \(\*memory_usage\)\(uint64_t \*used, uint64_t \*total\);", api),
          "MkwVkHost does not expose used and total game memory")
     need("*used = hos_used_memory(hos_program_size);" in backend and "*total = hos_total_memory;" in backend,

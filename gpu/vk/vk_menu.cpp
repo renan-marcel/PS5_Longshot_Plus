@@ -1004,6 +1004,42 @@ const char* hn_mic(int v, int variant) {
     if (variant > 1) return nullptr;
     return missing ? "Not plugged in: Default stands in until it is back." : "This microphone, by its name. A change applies at once.";
 }
+bool mic_preview_on = false;
+void mic_preview_sync(bool want) {
+    if (!host || !host->mic_preview || want == mic_preview_on) return;
+    mic_preview_on = want;
+    host->mic_preview(want ? 1 : 0);
+}
+void mic_level_query(float& level, int& state) {
+    level = 0.0f;
+    state = opts.mic <= 0 ? 0 : 2;
+    if (host && host->mic_level) host->mic_level(&level, &state);
+    if (opts.mic <= 0) level = 0.0f, state = 0;
+}
+const char* mic_source_label() {
+    if (opts.mic <= 0) return "Off";
+    if (opts.mic >= 2 && !(mic_missing && opts.mic == 2 + mic_listed) && can_mic()) {
+        const char* n = host->mic_name(opts.mic - 2);
+        if (n && strstr(n, "DualSense")) return "DualSense microphone";
+        if (n && strcmp(n, "PS5 Input") == 0) return "PS5 Input";
+        if (n && *n) return n;
+    }
+    if (can_mic() && host->mic_count() == 1) {
+        const char* n = host->mic_name(0);
+        if (n && strstr(n, "DualSense")) return "DualSense microphone";
+        if (n && strcmp(n, "PS5 Input") == 0) return "PS5 Input";
+    }
+    return "Default";
+}
+const char* hn_mic_level(int, int variant) {
+    if (variant > 2) return nullptr;
+    float level = 0.0f;
+    int state = 0;
+    mic_level_query(level, state);
+    if (variant == 0 || (variant < 0 && state == 0)) return "Off";
+    if (variant == 1 || (variant < 0 && state == 2)) return "Muted or unavailable";
+    return mic_source_label();
+}
 const char* tx_rumble(int v) { return v ? tx_percent(v) : "Off"; }
 // (longshot) Menu size: how large the overlays are drawn (vk_ui.h unit), Medium unless the player chooses Small or Large. It
 // was Auto by default, Large in fullscreen at 1080 lines and up while a controller opened the menu: the menu changed size with
@@ -1661,6 +1697,9 @@ Row rows[] = {
     {TAB_AUDIO, "Microphone", &opts.mic, 0, 2 + kMaxMics, 1, tx_mic,
      "What the ocarina hears when the game's microphone option is on (playing an instrument, or humming).", hn_mic, false,
      true},
+    {TAB_AUDIO, "Microphone level", nullptr, 0, 0, 0, nullptr,
+     "Live input level from the selected microphone. On PS5, choose the controller microphone in Control Center > Mic.",
+     hn_mic_level, false, true},
 
     // Gameplay
     {TAB_GAMEPLAY, "FPS counter", &opts.show_fps, 0, fps_stats::kLevels - 1, 1, tx_fps_level,
@@ -4030,6 +4069,45 @@ const char* bug_report_hint() {
 const char* const tab_titles[TAB_COUNT] = {"Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Debug"};
 inline const char* tab_title(int t) { return t >= 0 && t < TAB_COUNT ? tab_titles[t] : "Settings"; }
 inline bool cheat_is_toggle(int c) { return c == 0 || c == 1 || c == 7; }
+inline bool is_mic_level_row(const Row& r) { return r.tab == TAB_AUDIO && !r.value && !r.heading && strcmp(r.name, "Microphone level") == 0; }
+
+void mic_level_cell(ui::Ctx& c, ImVec2 va, ImVec2 vb, bool selected) {
+    const float s = c.s, rh = vb.y - va.y;
+    c.d->AddRectFilled(va, vb, ui::kCellDark);
+    c.d->AddRect(va, vb, ui::kEdge, 0, std::max(1.0f, s));
+    float level = 0.0f;
+    int state = 0;
+    mic_level_query(level, state);
+    constexpr int kSegs = 14;
+    const float pad_x = 12 * s;
+    const float bar_w = std::min(154 * s, (vb.x - va.x) * 0.48f);
+    const float bx1 = vb.x - pad_x;
+    const float bx0 = bx1 - bar_w;
+    const float gap = 3 * s;
+    const float seg_w = (bar_w - gap * (kSegs - 1)) / (float)kSegs;
+    const float bh = std::max(10 * s, rh * 0.44f);
+    const float by0 = va.y + (rh - bh) * 0.5f;
+    const float by1 = by0 + bh;
+    const int lit = state == 1 ? std::clamp((int)std::lround(level * kSegs), 0, kSegs) : 0;
+    const ImU32 off_col = ui::alpha(ui::kEdge, 0.38f);
+    for (int i = 0; i < kSegs; i++) {
+        const float sx0 = bx0 + i * (seg_w + gap);
+        const float sx1 = sx0 + seg_w;
+        ImU32 col = off_col;
+        if (i < lit) {
+            if (i >= 11) col = ui::rgba(235, 92, 68, 255);
+            else if (i >= 8) col = ui::kGoldHi;
+            else col = ui::rgba(92, 206, 132, 255);
+        }
+        c.d->AddRectFilled(ImVec2(sx0, by0), ImVec2(sx1, by1), col, 2 * s);
+    }
+    const char* status = state == 0 ? "Off" : state == 2 ? "Muted or unavailable" : mic_source_label();
+    const ImU32 ink = state == 1 ? ui::kInk : ui::kDim;
+    const float text_max = std::max(20 * s, bx0 - va.x - pad_x - 8 * s);
+    ui::text_mid(c, c.f.body, 15.5f * s, va.x + pad_x, va.y + rh * 0.5f, ink,
+                 fit(c, c.f.body, 15.5f * s, text_max, status, false).c_str());
+    if (selected) ui::glow(c, va, vb);
+}
 
 /// Draws a row's value cell (slider, toggle, choice, or subpage arrow), shared between the full menu and tuning bar
 void row_value_cell(ui::Ctx& c, const Row& r, ImVec2 va, ImVec2 vb, bool selected, float* t0, float* t1) {
@@ -4050,6 +4128,7 @@ void row_value_cell(ui::Ctx& c, const Row& r, ImVec2 va, ImVec2 vb, bool selecte
         else if (is_share_row(r)) choice_cell(c, va, vb, share_value.empty() ? "Save" : share_value, selected, false, false);   // (an action, not a page)
         else if (&r == &rows[kBugReportRow]) choice_cell(c, va, vb, bug_report_cell(), selected, false, false);   // (how the last report went)
         else if (is_amiibo_action(r)) choice_cell(c, va, vb, amiibo_action_text(r), selected, false, false);   // (an action, not a page)
+        else if (is_mic_level_row(r)) mic_level_cell(c, va, vb, selected);
         else {
             choice_cell(c, va, vb, "", selected, false, false);
             ui::triangle(c, ImVec2(vb.x - 15 * s, mid), 10 * s, 1, selected ? ui::kGoldInk : ui::kInk);
@@ -4208,6 +4287,7 @@ void draw_options(ui::Ctx& c) {
     if (is_share_row(selr) && !share_said.empty()) hint = share_said.c_str();   // (what the last save did)
     if (is_freeze_row(selr) || is_skipped_row(selr)) hint = freeze_hint(selr);   // (which shader, and whether it is left out)
     if (&selr == &rows[kBugReportRow]) hint = bug_report_hint();   // (the Bug report: where it was saved, or why not)
+    if (is_mic_level_row(selr)) hint = hn_mic_level(0, -1);
     // (longshot: the Amiibo tab's figure card above the help; on a narrow window no room for it, the reader's state in the hint)
     const float amiibo_foot = cur_tab == TAB_AMIIBO && !narrow ? amiibo_card(c, hx0, hx1, hh + 26 * s) + 16 * s : 0;
     if (cur_tab == TAB_AMIIBO && narrow && !hint) hint = amiibo_figs.empty() ? "No amiibo catalogue: build again with Download amiibo ticked." : amiibo_status_line(amiibo_state());
@@ -4241,7 +4321,7 @@ void draw_options(ui::Ctx& c) {
         } else if (selr.cheat >= 0) {
             if (const char* says = cheat_confirm(selr.cheat)) prompt_list[prompts_n++] = {ui::kConfirm, says};
             prompt_list[prompts_n++] = {ui::kCompact, "Compact", compact_key_name};
-        } else {
+        } else if (!is_mic_level_row(selr)) {
             prompt_list[prompts_n++] = {ui::kConfirm, confirms ? (pending == &selr ? "Confirm" : selr.name) : is_amiibo_action(selr) ? amiibo_action_text(selr) :
                                                       &selr == &rows[kBugReportRow] || is_share_row(selr) ? "Save" : "Open"};
         }
@@ -4854,6 +4934,8 @@ void draw_menu(ui::Ctx& c) {
     menu_ox = std::floor((c.w - k.w) * 0.5f);
     const int vtx0 = c.d->VtxBuffer.Size, cmd0 = c.d->CmdBuffer.Size;
     hits.clear(0, 0, k.w, k.h);
+    const bool want_mic_preview = !debug_warning && page == 0 && !(quick_debug && cur_tab == TAB_DEBUG) && !tune_mode && cur_tab == TAB_AUDIO && opts.mic != 0;
+    mic_preview_sync(want_mic_preview);
     if (debug_warning) draw_debug_warning(k);
     else if (page == 5) draw_ask(k);
     else if (page == 1) draw_controls(k);
@@ -6983,6 +7065,7 @@ void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h) {
     prebake(c);   // (the menu's glyphs at this size, before it opens: no hitch then)
     if (start) draw_startup(c);   // (under the menu)
     if (open) draw_menu(c);
+    else mic_preview_sync(false);
     if (clk && !open) draw_clock(c);
     if (fps || memory) draw_fps(c, open);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)
@@ -6995,10 +7078,14 @@ void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uin
     const bool fps = opts.show_fps && !start;
     const bool memory = opts.show_memory_graph && !start;
     const bool clk = opts.show_clock > 0 && !start;
-    if (!open && !fps && !memory && !clk) return;
+    if (!open && !fps && !memory && !clk) {
+        mic_preview_sync(false);
+        return;
+    }
     if (!ui::begin(w, h)) return;
     ui::Ctx c = ui_ctx(w, h);
     if (open) draw_menu(c);
+    else mic_preview_sync(false);
     if (clk && !open) draw_clock(c);
     if (fps || memory) draw_fps(c, open);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)

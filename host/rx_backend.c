@@ -60,6 +60,8 @@ int hos_binding(int set, int button, int slot);
 int hos_mic_count(void);            /* nn_audio_in.c: the microphones, for the Insert menu */
 const char *hos_mic_name(int index);
 void hos_mic_select(int mode, const char *name, int index);
+void hos_mic_preview(int active);
+int hos_mic_level(float *out_level, int *out_state);
 void hos_bind(int set, int button, int slot, int code);
 int hos_prompts_face(void);         /* prompts.c */
 int hos_prompts_live_parts(void);   /* prompts.c */
@@ -295,6 +297,7 @@ static const MkwVkHost vk_host = {
     host_take_text, hos_options_file,
     hos_audio_output_count, hos_audio_output_info, hos_audio_output_select, hos_audio_output_state,
     vk_amiibo_status, vk_amiibo_select, vk_amiibo_touch, vk_amiibo_config, host_memory_usage,
+    hos_mic_preview, hos_mic_level,
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
