@@ -1575,7 +1575,7 @@ static void fiber_switch(Ctx *from, HosFiber *to) {
     dst->tpidrro_el0 = t->ctx.tpidrro_el0;
     dst->thread = t->ctx.thread;
     if (from->poll) dst->poll = 1;   /* (a pending virtual-core request follows the thread) */
-    t->run_ctx = to ? &to->ctx : NULL;
+    __atomic_store_n(&t->run_ctx, to ? &to->ctx : NULL, __ATOMIC_RELEASE);
     SwitchToFiber(to ? to->host : t->host_fiber);
     /* back in `from`, maybe on another thread: take that one's identity (fiber_switch's caller set it already) */
 }
@@ -1779,11 +1779,16 @@ static void vc_acquire(HosThread *t) {
                 HosThread *h = vc_owner[k];
                 if ((m >> k & 1) && h && (!worst || h->priority > worst->priority)) worst = h;
             }
-        if (worst && !worst->vc_kick) {
-            worst->vc_kick = worst->priority > t->priority ? 1 : 2;
-            Ctx *rc = worst->run_ctx;   /* (a fiber's context while it runs one) */
-            __atomic_store_n(rc ? &rc->poll : &worst->ctx.poll, 1, __ATOMIC_RELAXED);
-            vc_st.kicks++;
+        if (worst) {
+            const int want_kick = worst->priority > t->priority ? 1 : 2;
+            const int cur_kick = __atomic_load_n(&worst->vc_kick, __ATOMIC_RELAXED);
+            if (!cur_kick || (want_kick == 1 && cur_kick != 1)) {
+                __atomic_store_n(&worst->vc_kick, want_kick, __ATOMIC_RELEASE);
+                vc_st.kicks++;
+            }
+            /* Always re-arm poll on the holder's active Ctx so a cleared poll or fiber switch cannot lose the kick. */
+            Ctx *rc = __atomic_load_n(&worst->run_ctx, __ATOMIC_ACQUIRE);
+            __atomic_store_n(rc ? &rc->poll : &worst->ctx.poll, 1, __ATOMIC_RELEASE);
         }
         SleepConditionVariableSRW(&t->vc_cv, &vc_lock, 1, 0);
         if (t->vc_held) break;   /* granted by a release */
