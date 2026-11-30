@@ -228,6 +228,14 @@ static void ps5_mic_drain_locked(struct ps5_mic_handle *h) {
         if (h->silent_state) continue;
         const size_t out_n = ps5_mic_resample(
             &h->resampler, raw, (size_t)n, h->hw_rate, (unsigned)h->freq, resampled, 2048);
+        /* DualSense AudioIn returns unboosted raw ADC levels; apply +12 dB (4x) saturated gain
+         * so normal voice/humming reaches the ocarina pitch detector's amplitude threshold. */
+        for (size_t i = 0; i < out_n; i++) {
+            int32_t v = (int32_t)resampled[i] * 4;
+            if (v > 32767) v = 32767;
+            else if (v < -32768) v = -32768;
+            resampled[i] = (int16_t)v;
+        }
         ps5_mic_ring_push(&h->ring, resampled, out_n);
     }
     if (stats.last_error < 0 && h->ring.count == 0 && h->silent_state == 0) {
