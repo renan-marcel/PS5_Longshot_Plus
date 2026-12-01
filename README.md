@@ -4,7 +4,7 @@ A native PlayStation 5 port of **Longshot**, the static recompilation of *The Le
 Nintendo Switch 2, with a desktop **builder** for Windows, Linux and macOS.
 
 **Current version: `v0.3.40-plus`** · [Releases](https://github.com/renan-marcel/PS5_Longshot_Plus/releases/latest)
-· [Español](README_ES.md) (older guide)
+· [Português (Brasil)](Readme_PTBR.md)
 
 > **Nothing from the game is in this repository or its releases.** The title is built on your computer from your own
 > copy of the game. Never share the folder it makes (`PPSA99198`), its packs, or anything made from your game.
