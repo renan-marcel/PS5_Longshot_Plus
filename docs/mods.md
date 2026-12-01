@@ -45,15 +45,16 @@ progress already saved with it.
 - RomFS lookup normalizes slashes and case. Use the game's spelling for portable files and directory
   listings. In folder mods, directory links are skipped and existing file links are still supported.
 
-The loader extracts active ZIPs in blocks to `cache/mods-v1/` beside the title, outside the mods folder.
+The loader extracts active ZIPs in blocks to `mod_cache/<slot>/` beside the mods folder, one slot per ZIP
+(`HOS_MODS_CACHE` names another folder).
 It supports Store and Deflate (inflated with zlib, `third_party/zlib`) and checks entry paths, expanded sizes and CRCs before publishing an
 extraction. Limits are 16,384 entries, 32 directory levels, 512 MiB per file, 2 GiB of expanded RomFS
 data and 3 GiB per ZIP. Encrypted, split and ZIP64 archives are unsupported. Archives with unsafe paths,
 links, colliding names, ambiguous RomFS roots or damaged contents show a reason. Damage in a compressed
 payload can be detected when the game first extracts the enabled ZIP.
 
-An unchanged ZIP reuses its completed extraction. Updated ZIPs get a new cache path so a running game
-can keep reading its current files. Interrupted extractions are left out of the index. You can remove the
+An unchanged ZIP (same size, time and fingerprint) reuses its completed extraction. An updated ZIP is
+extracted to `<slot>.tmp` and replaces its slot at the next start, so restart the game after updating one. Interrupted extractions are left out of the index. You can remove the
 cache with the game closed to reclaim space from old versions and interrupted stages. The original ZIPs,
 base files and saves stay in their own folders.
 
