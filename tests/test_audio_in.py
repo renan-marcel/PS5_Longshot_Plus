@@ -89,6 +89,7 @@ int hos_sdl_mic_read(void *mic, void *dst, int bytes) {
 }
 void hos_sdl_mic_clear(void *mic) { (void)mic; mic_bytes = 0; }
 void hos_sdl_mic_close(void *mic) { (void)mic; closed++; }
+int hos_sdl_mic_status(void *mic) { return mic ? 1 : -1; }
 
 /* an HLE function called with its arguments in x0.. as the lifted code makes the call: the result in x0 */
 static Ctx c;
@@ -456,8 +457,8 @@ def main():
                            ('fixture.c', FIXTURE)):
             (folder / name).write_text(text, encoding='utf-8')
         exe = folder / 'fixture'
-        subprocess.run([a.cc, '-std=gnu11', '-include', ENV_ON_H, '-Wall', '-Wextra', '-Werror', '-I', str(folder), str(folder / 'fixture.c'),
-                        '-o', str(exe)], check=True)
+        subprocess.run([a.cc, '-std=gnu11', '-include', ENV_ON_H, '-Wall', '-Wextra', '-Werror', '-I', str(folder),
+                        '-I', str(ROOT / 'host'), str(folder / 'fixture.c'), '-lm', '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True)
         # (the menu's side: the row's choice by name, gpu/vk/vk_menu.cpp)
         menu = (ROOT / 'gpu' / 'vk' / 'vk_menu.cpp').read_text(encoding='utf-8')

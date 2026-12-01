@@ -315,6 +315,9 @@ static const char *log_level_tag(int level) {
     }
 }
 
+#ifdef __PROSPERO__
+void hos_ps5_log_keep(const char *s, size_t n);   /* (host/ps5/ps5_bug_report.c) */
+#endif
 static void hos_vlog(int level, const char *fmt, va_list ap) {
     char buf[1024], line[1100];
     vsnprintf(buf, sizeof buf, fmt, ap);
@@ -328,6 +331,10 @@ static void hos_vlog(int level, const char *fmt, va_list ap) {
         void hos_control_log(const char *line);
         hos_control_log(line);
     }
+#ifdef __PROSPERO__
+    hos_ps5_log_keep(line, strlen(line));   /* (the console keeps no log file and has no log thread: its last 64 KB for a break's
+                                               report, host/ps5/ps5_bug_report.c; from any thread) */
+#endif
     if (log_queue(line)) return;
     fputs(line, stderr);
     fflush(stderr);
@@ -356,6 +363,12 @@ void hos_fatal(Ctx *c, const char *fmt, ...) {
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     log_flush();
+#ifdef __PROSPERO__
+    {   /* (the break's report in bug-reports/: host/ps5/ps5_bug_report.c) */
+        void hos_ps5_bug_report(const char *kind, const char *reason, const char *detail);
+        hos_ps5_bug_report("crash", "FATAL", buf);
+    }
+#endif
     fprintf(stderr, "[hos %s] FATAL: %s", cur ? cur->name : "host", buf);
     if (c) fprintf(stderr, " (lr %#llx sp %#llx)", (unsigned long long)c->x[30], (unsigned long long)c->x[31]);
     fprintf(stderr, "\n");
@@ -1562,7 +1575,7 @@ static void fiber_switch(Ctx *from, HosFiber *to) {
     dst->tpidrro_el0 = t->ctx.tpidrro_el0;
     dst->thread = t->ctx.thread;
     if (from->poll) dst->poll = 1;   /* (a pending virtual-core request follows the thread) */
-    t->run_ctx = to ? &to->ctx : NULL;
+    __atomic_store_n(&t->run_ctx, to ? &to->ctx : NULL, __ATOMIC_RELEASE);
     SwitchToFiber(to ? to->host : t->host_fiber);
     /* back in `from`, maybe on another thread: take that one's identity (fiber_switch's caller set it already) */
 }
@@ -1766,11 +1779,16 @@ static void vc_acquire(HosThread *t) {
                 HosThread *h = vc_owner[k];
                 if ((m >> k & 1) && h && (!worst || h->priority > worst->priority)) worst = h;
             }
-        if (worst && !worst->vc_kick) {
-            worst->vc_kick = worst->priority > t->priority ? 1 : 2;
-            Ctx *rc = worst->run_ctx;   /* (a fiber's context while it runs one) */
-            __atomic_store_n(rc ? &rc->poll : &worst->ctx.poll, 1, __ATOMIC_RELAXED);
-            vc_st.kicks++;
+        if (worst) {
+            const int want_kick = worst->priority > t->priority ? 1 : 2;
+            const int cur_kick = __atomic_load_n(&worst->vc_kick, __ATOMIC_RELAXED);
+            if (!cur_kick || (want_kick == 1 && cur_kick != 1)) {
+                __atomic_store_n(&worst->vc_kick, want_kick, __ATOMIC_RELEASE);
+                vc_st.kicks++;
+            }
+            /* Always re-arm poll on the holder's active Ctx so a cleared poll or fiber switch cannot lose the kick. */
+            Ctx *rc = __atomic_load_n(&worst->run_ctx, __ATOMIC_ACQUIRE);
+            __atomic_store_n(rc ? &rc->poll : &worst->ctx.poll, 1, __ATOMIC_RELEASE);
         }
         SleepConditionVariableSRW(&t->vc_cv, &vc_lock, 1, 0);
         if (t->vc_held) break;   /* granted by a release */

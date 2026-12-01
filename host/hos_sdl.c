@@ -620,6 +620,7 @@ void hos_sdl_mic_close(void *mic) {
     }
     ((void (*)(void *))rec.Destroy)(mic);
 }
+int hos_sdl_mic_status(void *mic) { return mic ? 1 : -1; }
 
 /* ---- controllers ---- */
 int hos_sdl_pads_list(int32_t *ids, int *opens, int max) {   /* (SDL3 opens by id; SDL2 by device index) */

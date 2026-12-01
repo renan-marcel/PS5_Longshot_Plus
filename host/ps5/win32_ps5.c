@@ -1,4 +1,5 @@
 #include "../../gpu/vk/zone_boost.h"
+#include "mem_arena/ps5_dm_pool.h"
 /* PS5: the Win32 calls host/posix/win32_posix.c leaves to the console (host/ps5/win32_ps5.h): memory, thread and fiber
    stacks, futexes, modules and the process's exit. Built into the PS5 executable only (ps5/build.py).
 
@@ -71,12 +72,56 @@ enum { U_RESERVED = 0, U_COMMITTED = 1 };
 static uint8_t *unit_state;                   /* GUEST_UNITS bytes, made with the reservation */
 static uint8_t *unit_ahead;                   /* (HOS_PS5_ZERO_SCAN) 1: backed by hos_ps5_commit_now, not by a touch */
 static int64_t *unit_phys;                    /* a committed unit's direct memory (for its decommit) */
+static uint64_t *unit_dm_handle;              /* (LONGSHOT_DM_OFFSET_ALLOCATOR) ps5_dm_pool handle per unit */
 static int64_t *free_units;                   /* direct memory of decommitted units, taken first by the next commits */
 static size_t free_count, free_cap;
 static int window_reserved;
 static pthread_mutex_t window_lock = PTHREAD_MUTEX_INITIALIZER;
 static int64_t block_next, block_end;         /* direct memory of the current block not mapped yet */
 static uint64_t committed_bytes;
+static uint64_t reused_bytes, decommitted_bytes;   /* (window_lock: commits taken from free_units, and all given back to it) */
+static size_t g_free_units_bytes;
+static uint64_t g_released_dm_bytes;
+static uint64_t g_trim_runs;
+
+static int dm_offset_allocator_on(void) {
+    static int cached = -1;
+    if (cached == -1) {
+        const char *e = getenv("LONGSHOT_DM_OFFSET_ALLOCATOR");
+        cached = (e && *e && strcmp(e, "0") != 0) ? 1 : 0;
+    }
+    return cached;
+}
+
+static int free_units_keep_mb(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        const char *e = getenv("LONGSHOT_FREE_UNITS_KEEP_MB");
+        if (e && *e) {
+            char *end = NULL;
+            long v = strtol(e, &end, 10);
+            cached = (end != e && v >= 0) ? (int)v : -1;
+        } else {
+            cached = -1;
+        }
+    }
+    return cached;
+}
+
+static size_t free_units_min_run_units(void) {
+    static size_t cached = 0;
+    if (!cached) {
+        const char *e = getenv("LONGSHOT_FREE_UNITS_MIN_RUN_MB");
+        long mb = 2;
+        if (e && *e) {
+            char *end = NULL;
+            long v = strtol(e, &end, 10);
+            if (end != e && v >= 0) mb = v;
+        }
+        cached = mb > 0 ? ((size_t)mb << 20) / UNIT : 1;
+    }
+    return cached;
+}
 
 static int in_window(uintptr_t lo, uintptr_t hi) { return lo >= HOS_PS5_GUEST_LO && hi <= HOS_PS5_GUEST_HI && lo < hi; }
 
@@ -85,6 +130,10 @@ static int reserve_window(void) {
     unit_state = calloc(GUEST_UNITS, 1);
     unit_phys = calloc(GUEST_UNITS, sizeof *unit_phys);
     if (!unit_state || !unit_phys) return 0;
+    if (dm_offset_allocator_on()) {
+        unit_dm_handle = calloc(GUEST_UNITS, sizeof *unit_dm_handle);
+        if (!unit_dm_handle) return 0;
+    }
     for (uintptr_t at = HOS_PS5_GUEST_LO; at < HOS_PS5_GUEST_HI; at += PIECE) {
         const int r = ps5_vrange_reserve_at((void *)at, PIECE);
         if (r) {
@@ -163,13 +212,31 @@ static int commit_units(uintptr_t lo, uintptr_t hi) {
         uint64_t need = (run - u) * UNIT;
         while (need) {
             uint64_t got = 0;
-            int64_t phys;
-            if (free_count) {   /* (decommitted units' memory, again: as many as lie one after another, in one mapping; a run
+            int64_t phys = -1;
+            uint64_t dm_handle = 0;
+            if (dm_offset_allocator_on()) {
+                dm_alloc_t da = {0, 0};
+                const uint64_t large_thresh = 2ULL << 20;
+                uint64_t ask = (need >= large_thresh) ? (need & ~(large_thresh - 1)) : UNIT;
+                int rc = ps5_dm_pool_alloc(ask, &da);
+                if (rc != 0 && ask > UNIT) {
+                    ask = UNIT;
+                    rc = ps5_dm_pool_alloc(ask, &da);
+                }
+                if (rc != 0) return 0;
+                phys = (int64_t)da.phys_addr;
+                dm_handle = da.handle;
+                got = ask;
+                if ((dm_handle & (1ULL << 63)) == 0)
+                    __atomic_add_fetch(&reused_bytes, got, __ATOMIC_RELAXED);
+            } else if (free_count) {   /* (decommitted units' memory, again: as many as lie one after another, in one mapping; a run
                                    was pushed lowest first, so it comes off the top highest first) */
                 uint64_t k = 1;
                 while (k < need / UNIT && k < free_count && free_units[free_count - 1 - k] == free_units[free_count - k] - (int64_t)UNIT) k++;
                 free_count -= k;
+                __atomic_store_n(&g_free_units_bytes, free_count * UNIT, __ATOMIC_RELAXED);
                 phys = free_units[free_count], got = k * UNIT;
+                __atomic_add_fetch(&reused_bytes, got, __ATOMIC_RELAXED);   /* (logs/memory.txt's "pool" line) */
             } else phys = direct_take(need, &got);
             if (phys < 0) return 0;   /* (commit_units_wait says so) */
             void *want = (void *)(HOS_PS5_GUEST_LO + u * UNIT);
@@ -179,12 +246,15 @@ static int commit_units(uintptr_t lo, uintptr_t hi) {
             const int how = ps5_map_zeroed(want, got, phys, zero_first_on(), guest_map, guest_unmap, zero_wait, &r);
             commit_maps++, commit_late += how == 2;
             if (!how) {
+                if (dm_offset_allocator_on())
+                    ps5_dm_pool_free((dm_alloc_t){(off_t)phys, dm_handle}, got);
                 hos_ps5_klog_now("[ps5] guest commit: mapping %#llx+%#llx failed (%#x)", (unsigned long long)(uintptr_t)want,
                                  (unsigned long long)got, (unsigned)r);
                 return 0;
             }
             for (uint64_t k = 0; k < got / UNIT; k++) {
                 unit_phys[u + k] = phys + (int64_t)(k * UNIT);
+                if (unit_dm_handle) unit_dm_handle[u + k] = dm_handle;
                 __atomic_store_n(&unit_state[u + k], U_COMMITTED, __ATOMIC_RELEASE);
             }
             committed_bytes += got;
@@ -246,13 +316,14 @@ int hos_ps5_decommit(void *addr, size_t size) {
        45 while a scene was up, and the game stood still for 1.8 s whenever it gave a large region back) */
     const double t0 = now_ms();
     uint64_t units = 0;
+    const int use_oa = dm_offset_allocator_on();
     pthread_mutex_lock(&window_lock);
     for (uintptr_t at = ulo; at < uhi;) {
         uint64_t u = (at - HOS_PS5_GUEST_LO) / UNIT;
         if (unit_state[u] != U_COMMITTED) { at += UNIT; continue; }
         uint64_t n = 1;
         while (at + n * UNIT < uhi && unit_state[u + n] == U_COMMITTED) n++;
-        if (free_count + n > free_cap) {
+        if (!use_oa && free_count + n > free_cap) {
             size_t cap = free_cap ? free_cap * 2 : 65536;
             while (cap < free_count + n) cap *= 2;
             int64_t *grown = realloc(free_units, cap * sizeof *grown);
@@ -268,14 +339,166 @@ int hos_ps5_decommit(void *addr, size_t size) {
             at += n * UNIT;
             continue;   /* (their memory is lost to the game; the units read as reserved and are backed afresh if touched) */
         }
-        for (uint64_t k = 0; k < n; k++) free_units[free_count++] = unit_phys[u + k];
+        if (use_oa) {
+            for (uint64_t k = 0; k < n; k++)
+                ps5_dm_pool_free((dm_alloc_t){(off_t)unit_phys[u + k], unit_dm_handle[u + k]}, UNIT);
+        } else {
+            for (uint64_t k = 0; k < n; k++) free_units[free_count++] = unit_phys[u + k];
+            __atomic_store_n(&g_free_units_bytes, free_count * UNIT, __ATOMIC_RELAXED);
+        }
         committed_bytes -= n * UNIT;
+        __atomic_add_fetch(&decommitted_bytes, n * UNIT, __ATOMIC_RELAXED);
         units += n;
         at += n * UNIT;
     }
+    size_t retained = free_count * UNIT;
     pthread_mutex_unlock(&window_lock);
     if (now_ms() - t0 >= 20) hos_ps5_klog_now("[ps5] guest decommit: %llu MiB given back in %.0f ms", (unsigned long long)(units * UNIT >> 20), now_ms() - t0);
+    const int keep_mb = free_units_keep_mb();
+    if (use_oa) {
+        dm_pool_stats_t st;
+        ps5_dm_pool_stats(&st);
+        retained = st.small_slabs_bytes - st.small_used_bytes;
+        const size_t keep_bytes = (keep_mb >= 0) ? ((size_t)keep_mb << 20) : (32ULL << 20);
+        if (retained > keep_bytes + (16ULL << 20))
+            hos_ps5_trim_free_units(keep_bytes);
+    } else if (keep_mb >= 0) {
+        const size_t keep_bytes = (size_t)keep_mb << 20;
+        if (retained > keep_bytes + (16ULL << 20))
+            hos_ps5_trim_free_units(keep_bytes);
+    }
     return 1;
+}
+
+typedef struct {
+    int64_t addr;
+    size_t units;
+    int release;
+} DmRun;
+
+static int cmp_i64_asc(const void *a, const void *b) {
+    const int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static int cmp_run_desc(const void *a, const void *b) {
+    const DmRun *x = (const DmRun *)a, *y = (const DmRun *)b;
+    if (x->units != y->units) return x->units > y->units ? -1 : 1;
+    return (x->addr > y->addr) - (x->addr < y->addr);
+}
+
+size_t hos_ps5_trim_free_units(size_t keep_bytes) {
+    if (dm_offset_allocator_on()) {
+        const size_t keep_slabs = (keep_bytes > 0) ? 1u : 0u;
+        const size_t released = ps5_dm_pool_trim(keep_slabs);
+        if (released > 0) {
+            __atomic_add_fetch(&g_released_dm_bytes, (uint64_t)released, __ATOMIC_RELAXED);
+            __atomic_add_fetch(&g_trim_runs, (uint64_t)(released / (8ULL << 20)), __ATOMIC_RELAXED);
+        }
+        return released;
+    }
+    const int keep_mb = free_units_keep_mb();
+    if (keep_mb < 0) return 0;
+    if (keep_bytes == (size_t)-1) keep_bytes = (size_t)keep_mb << 20;
+    /* Emergency drain (keep_bytes == 0) must also release <2 MiB runs so small fragments do not stay trapped. */
+    const size_t min_run = (keep_bytes == 0) ? 1 : free_units_min_run_units();
+
+    pthread_mutex_lock(&window_lock);
+    const size_t retained_bytes = free_count * UNIT;
+    if (retained_bytes <= keep_bytes || !free_count) {
+        pthread_mutex_unlock(&window_lock);
+        return 0;
+    }
+
+    qsort(free_units, free_count, sizeof *free_units, cmp_i64_asc);
+
+    DmRun *runs = malloc(free_count * sizeof *runs);
+    if (!runs) {
+        pthread_mutex_unlock(&window_lock);
+        return 0;
+    }
+    size_t nruns = 0;
+    for (size_t i = 0; i < free_count; ) {
+        size_t len = 1;
+        while (i + len < free_count && free_units[i + len] == free_units[i + len - 1] + (int64_t)UNIT) len++;
+        runs[nruns++] = (DmRun){free_units[i], len, 0};
+        i += len;
+    }
+
+    /* Prioritize releasing largest contiguous runs >= min_run first until retained <= keep_bytes */
+    qsort(runs, nruns, sizeof *runs, cmp_run_desc);
+    size_t keep_units = keep_bytes / UNIT;
+    size_t cur_units = free_count;
+    size_t n_rel = 0;
+    for (size_t r = 0; r < nruns && cur_units > keep_units; r++) {
+        if (runs[r].units < min_run) break;
+        runs[r].release = 1;
+        cur_units -= runs[r].units;
+        n_rel++;
+    }
+
+    /* Repack remaining runs: largest runs at index 0, smallest 64 KiB fragments at LIFO tail */
+    size_t out_count = 0;
+    for (size_t r = 0; r < nruns; r++) {
+        if (runs[r].release) continue;
+        for (size_t k = 0; k < runs[r].units; k++) {
+            free_units[out_count++] = runs[r].addr + (int64_t)(k * UNIT);
+        }
+    }
+    free_count = out_count;
+    __atomic_store_n(&g_free_units_bytes, free_count * UNIT, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&window_lock);
+
+    if (!n_rel) {
+        free(runs);
+        return 0;
+    }
+
+    size_t released_now = 0;
+    for (size_t r = 0; r < nruns; r++) {
+        if (!runs[r].release) continue;
+        const size_t len = runs[r].units * UNIT;
+        const int rc = sceKernelReleaseDirectMemory(runs[r].addr, len);
+        if (rc != 0) {
+            static int logged_fail;
+            if (!__atomic_exchange_n(&logged_fail, 1, __ATOMIC_RELAXED))
+                hos_ps5_klog_now("[PS5_TRIM] sceKernelReleaseDirectMemory failed rc=0x%x", (unsigned)rc);
+            pthread_mutex_lock(&window_lock);
+            for (size_t j = r; j < nruns; j++) {
+                if (!runs[j].release) continue;
+                const size_t u = runs[j].units;
+                if (free_count + u > free_cap) {
+                    size_t cap = free_cap ? free_cap * 2 : 65536;
+                    while (cap < free_count + u) cap *= 2;
+                    int64_t *grown = realloc(free_units, cap * sizeof *grown);
+                    if (grown) { free_units = grown; free_cap = cap; }
+                }
+                if (free_count + u <= free_cap) {
+                    for (size_t k = 0; k < u; k++) free_units[free_count++] = runs[j].addr + (int64_t)(k * UNIT);
+                }
+            }
+            __atomic_store_n(&g_free_units_bytes, free_count * UNIT, __ATOMIC_RELAXED);
+            pthread_mutex_unlock(&window_lock);
+            break;
+        }
+        __atomic_add_fetch(&g_released_dm_bytes, (uint64_t)len, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&g_trim_runs, 1, __ATOMIC_RELAXED);
+        released_now += len;
+    }
+    free(runs);
+    return released_now;
+}
+
+void hos_ps5_free_units_stats(size_t *out_retained_bytes, uint64_t *out_released_bytes) {
+    if (dm_offset_allocator_on()) {
+        dm_pool_stats_t st;
+        ps5_dm_pool_stats(&st);
+        if (out_retained_bytes) *out_retained_bytes = st.small_slabs_bytes - st.small_used_bytes;
+        if (out_released_bytes) *out_released_bytes = st.released_slabs_bytes;
+        return;
+    }
+    if (out_retained_bytes) *out_retained_bytes = __atomic_load_n(&g_free_units_bytes, __ATOMIC_RELAXED);
+    if (out_released_bytes) *out_released_bytes = __atomic_load_n(&g_released_dm_bytes, __ATOMIC_RELAXED);
 }
 
 static int prot_bits(DWORD protect) {
@@ -848,78 +1071,6 @@ __attribute__((constructor)) void hos_ps5_clock_init(void) {
     fprintf(stderr, "[ps5] clock: the time stamp counter at %llu Hz\n", (unsigned long long)hz);
 }
 
-/* The game's package on the console: HOS_PS5_NUP, else the copy an emulator there already keeps, so one 25 GB file serves
-   both: EglantinePS5's folder (under the name its dump has), PS5_Lichii's, then the one that had before 2026-11-10 (when
-   none is there, the first, for the message). */
-static int ps5_is_oot_nup(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return 0;
-    char hdr[16384];
-    size_t got = fread(hdr, 1, sizeof hdr - 1, f);
-    fclose(f);
-    if (got < 16) return 0;
-    for (size_t i = 0; i + 16 <= got; i++) {
-        if (strncasecmp(hdr + i, "0400486024dec000", 16) == 0) return 1;
-    }
-    return 0;
-}
-static int ps5_find_any_nup_in_dir(const char *dir, char *out, size_t out_sz) {
-    DIR *d = opendir(dir);
-    if (!d) return 0;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-        const char *name = de->d_name;
-        if (name[0] == '.') continue;
-        size_t len = strlen(name);
-        if (len > 4 && strcasecmp(name + len - 4, ".nup") == 0) {
-            int n = snprintf(out, out_sz, "%s/%s", dir, name);
-            if (n > 0 && (size_t)n < out_sz && access(out, R_OK) == 0 && ps5_is_oot_nup(out)) {
-                closedir(d);
-                return 1;
-            }
-        }
-    }
-    closedir(d);
-    return 0;
-}
-const char *hos_ps5_nup(void) {
-    static char discovered[PATH_MAX];
-    static const char *const scan_dirs[] = {
-        "/data/longshotplus/roms",
-        "/data/longshot/roms",
-        "/data/eglantineps5/roms"
-    };
-    static const char *const places[] = {
-        "/data/longshotplus/roms/oot.nup",
-        "/data/longshot/roms/oot.nup",
-        "/data/eglantineps5/roms/The Legend of Zelda Ocarina of Time [0400486024dec000][v131072].nup",
-        "/data/eglantineps5/roms/oot.nup", "/data/lichii/roms/oot/oot.nup", "/data/prosperoeden/roms/oot/oot.nup"};
-    const char *set = getenv("HOS_PS5_NUP");
-    if (set && *set) return set;
-    for (size_t i = 0; i < sizeof scan_dirs / sizeof *scan_dirs; i++)
-        if (ps5_find_any_nup_in_dir(scan_dirs[i], discovered, sizeof discovered)) return discovered;
-    for (size_t i = 0; i < sizeof places / sizeof *places; i++)
-        if (access(places[i], R_OK) == 0) return places[i];
-    return places[0];
-}
-static double file_probe_read_gap;
-static void *file_probe_read(void *unused) {   /* (the game's own reads: 64 KiB pieces of its package, here and there) */
-    (void)unused;
-    const char *nup = hos_ps5_nup();
-    FILE *f = fopen(nup, "rb");
-    if (!f) return NULL;
-    static char piece[65536];
-    uint64_t at = 12345;
-    while (!file_probe_stop) {
-        at = at * 6364136223846793005ull + 1442695040888963407ull;
-        const double t = now_ms();
-        fseeko(f, (off_t)((at >> 20) % (20ull << 30)) & ~(off_t)0xffff, SEEK_SET);
-        if (fread(piece, 1, sizeof piece, f) == 0) clearerr(f);
-        if (now_ms() - t > file_probe_read_gap) file_probe_read_gap = now_ms() - t;
-    }
-    fclose(f);
-    return NULL;
-}
 static void file_probe_at(const char *dir) {
     char path[256], tmp[256];
     snprintf(path, sizeof path, "%s/probe-file.bin", dir);
@@ -929,14 +1080,9 @@ static void file_probe_at(const char *dir) {
     if (!data) return;
     memset(data, 0x5a, n);
     file_probe_stop = 0, file_probe_gap[0] = file_probe_gap[1] = 0;
-    pthread_t a, b, c;
-    file_probe_read_gap = 0;
+    pthread_t a, b;
     pthread_create(&a, NULL, file_probe_cpu, NULL);
     pthread_create(&b, NULL, file_probe_open, NULL);
-    pthread_create(&c, NULL, file_probe_read, NULL);
-    { struct timespec warm = {0, 300000000}; nanosleep(&warm, NULL); }
-    const double idle_read = file_probe_read_gap;
-    file_probe_read_gap = 0;
     const double t0 = now_ms();
     FILE *f = fopen(tmp, "wb");
     const double t1 = now_ms();
@@ -951,10 +1097,7 @@ static void file_probe_at(const char *dir) {
     file_probe_stop = 1;
     pthread_join(a, NULL);
     pthread_join(b, NULL);
-    pthread_join(c, NULL);
     free(data);
-    fprintf(stderr, "[ps5] timing: a read of 64 KiB from the game's package: %.1f ms at most with nothing written, %.1f ms while "
-            "the 24 MB went to %s\n", idle_read, file_probe_read_gap, dir);
     fprintf(stderr, "[ps5] timing: 24 MB to %s: open %.1f ms, write %.1f, close %.1f, rename %.1f, unlink %.1f; meanwhile a "
             "computing thread paused %.1f ms at most, one opening a file in /app0 %.1f ms\n", dir, t1 - t0, t2 - t1, t3 - t2,
             t4 - t3, t5 - t4, file_probe_gap[0], file_probe_gap[1]);
@@ -1292,6 +1435,8 @@ static uint64_t floor_bytes(void) {
     const char *e = getenv("HOS_PS5_MEM_FLOOR_MB");
     return (e && *e ? strtoull(e, NULL, 10) : 220) << 20;
 }
+static const char *const trace_paths[2] = {"/data/homebrew/PPSA99198/logs/crash_trace.txt",
+                                           "/data/longshot/PPSA99198/logs/crash_trace.txt"};
 static void ps5_write_crash_trace(const char *reason, uint64_t room_mb) {
     char buf[512];
     uint64_t raw_key = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
@@ -1308,8 +1453,8 @@ static void ps5_write_crash_trace(const char *reason, uint64_t room_mb) {
         (unsigned long long)gfx_key, (unsigned long long)gfx_s0, (unsigned long long)gfx_s1,
         (unsigned long long)cs_key, is_comp, (unsigned long long)pkey);
     if (n > 0) {
-        int fd = open("/data/homebrew/PPSA99198/logs/crash_trace.txt", O_WRONLY | O_CREAT | O_APPEND | O_SYNC, 0666);
-        if (fd < 0) fd = open("/data/longshot/PPSA99198/logs/crash_trace.txt", O_WRONLY | O_CREAT | O_APPEND | O_SYNC, 0666);
+        int fd = open(trace_paths[0], O_WRONLY | O_CREAT | O_APPEND | O_SYNC, 0666);
+        if (fd < 0) fd = open(trace_paths[1], O_WRONLY | O_CREAT | O_APPEND | O_SYNC, 0666);
         if (fd >= 0) {
             (void)write(fd, buf, (size_t)n);
             close(fd);
@@ -1317,12 +1462,129 @@ static void ps5_write_crash_trace(const char *reason, uint64_t room_mb) {
         hos_ps5_klog_now("%s", buf);
     }
 }
+/* (longshot) The crash trace's file, for the Debug tab's GPU freeze shader row (gpu/vk/vk_menu.cpp, gpu/vk/gpu_skip.h): the
+   first of the two places that has one, else the first */
+const char *hos_ps5_trace_path(void) {
+    return access(trace_paths[0], F_OK) == 0 || access(trace_paths[1], F_OK) != 0 ? trace_paths[0] : trace_paths[1];
+}
+/* (longshot) A line of the shader probe (gpu/vk/vk_draw.cpp probe_dispatch) into the crash trace, as [PS5-PROBE] <line>:
+   synchronous, so it is there even when the GPU stops right after */
+void hos_ps5_trace_note(const char *line) {
+    int fd = open(trace_paths[0], O_WRONLY | O_CREAT | O_APPEND | O_SYNC, 0666);
+    if (fd < 0) fd = open(trace_paths[1], O_WRONLY | O_CREAT | O_APPEND | O_SYNC, 0666);
+    if (fd < 0) return;
+    (void)write(fd, "[PS5-PROBE] ", 12);
+    (void)write(fd, line, strlen(line));
+    (void)write(fd, "\n", 1);
+    close(fd);
+}
+
+/* (longshot) The report a break leaves in bug-reports/ (host/ps5/ps5_bug_report.c), with what the title knows now: once per
+   run for each kind ("crash", "freeze"), in the title folder the crash trace is in */
+#include "ps5_bug_report.h"
+void hos_ps5_bug_report(const char *kind, const char *reason, const char *detail) {
+    static int crash_done, freeze_done;
+    int *done = kind && !strcmp(kind, "freeze") ? &freeze_done : &crash_done;
+    if (__atomic_exchange_n(done, 1, __ATOMIC_ACQ_REL)) return;
+    static char title[256], facts[2048], made[1024];
+    const char *trace = hos_ps5_trace_path();
+    const char *cut = strstr(trace, "/logs/crash_trace.txt");
+    snprintf(title, sizeof title, "%.*s", cut ? (int)(cut - trace) : (int)strlen(trace), trace);
+    const char *hos_version(void);
+    const char *asset_prefetch_scene_now(void);
+    int hos_longshot_env_read(void);   /* (host/hos_main.c) */
+    const char *scene = asset_prefetch_scene_now();
+    const uint64_t raw = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+    snprintf(facts, sizeof facts,
+             "Version: %s\nScene: %s\nFree memory: %llu MiB (the last the watchdog saw)\nFrames shown: %lld\n"
+             "Last graphics program: %016llx (stages %016llx, %016llx)\nLast compute program: %016llx\n"
+             "Last program drawn: %016llx (%s)\nMemory floor: %llu MiB (the title closes itself under it)\n"
+             "longshot_env.txt: %s\n", hos_version(), scene && scene[0] ? scene : "not known yet",
+             (unsigned long long)__atomic_load_n(&g_ps5_free_mem_mb, __ATOMIC_RELAXED),
+             (long long)__atomic_load_n(&g_last_present_seen, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_last_gfx_key, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_last_gfx_stage0, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_last_gfx_stage1, __ATOMIC_RELAXED),
+             (unsigned long long)__atomic_load_n(&g_last_cs_key, __ATOMIC_RELAXED),
+             (unsigned long long)(raw & ~(1ull << 63)), (raw >> 63) ? "compute" : "graphics",
+             (unsigned long long)(floor_bytes() >> 20),
+             hos_longshot_env_read() ? "read" : "not found (the PS5 profile's safe values were used)");
+    if (hos_ps5_bug_report_write(title, kind ? kind : "crash", reason, detail, facts, made, sizeof made))
+        hos_ps5_klog_now("[ps5] the break's report: %s", made);
+}
 
 static void ps5_crash_sig_handler(int sig) {
     char msg[64];
     snprintf(msg, sizeof msg, "SIGNAL_%d", sig);
     ps5_write_crash_trace(msg, __atomic_load_n(&g_ps5_free_mem_mb, __ATOMIC_RELAXED));
+    hos_ps5_bug_report("crash", msg, sig == SIGSEGV || sig == SIGBUS ? "a memory fault" : sig == SIGILL ?
+                       "an illegal instruction" : sig == SIGABRT ? "an abort" : NULL);
     _exit(128 + sig);
+}
+
+void hos_log(const char *fmt, ...);   /* (host/hos_thread.c: the log, kept for a break's report) */
+
+/* (longshot) logs/memory.txt (host/ps5/memory_line.h): the console's memory and the renderer's at each zone change, 5 s after
+   it, every minute and just before a floor exit, written from this watch thread */
+#include "memory_line.h"
+#include "ps5_logfile.h"
+#include "asset_prefetch.h"
+static int mem_zone_changed;
+static void mem_on_zone(const char *old_zone, const char *new_zone) {   /* (the prefetch's zone change: host/ps5/asset_prefetch.c) */
+    (void)old_zone, (void)new_zone;
+    __atomic_store_n(&mem_zone_changed, 1, __ATOMIC_RELEASE);
+}
+static void mem_write(const char *why, uint64_t room, uint64_t started_ms) {
+    int64_t at = 0;
+    size_t largest = 0;
+    sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &at, &largest);
+    AssetPrefetchStats ps;
+    memset(&ps, 0, sizeof ps);
+    asset_prefetch_stats(&ps);
+    char renderer[512] = "";
+    extern void rx_vk_memory_stats(char *out, size_t n) __attribute__((weak));
+    if (rx_vk_memory_stats) rx_vk_memory_stats(renderer, sizeof renderer);
+    const uint64_t now = zone_now_ms();
+    char line[1024];
+    memory_line(line, sizeof line, (double)(now - started_ms) / 1000.0, why, asset_prefetch_scene_now(), asset_prefetch_zone_now(),
+                room >> 20, (uint64_t)largest >> 20, __atomic_load_n(&committed_bytes, __ATOMIC_RELAXED) >> 20, ps.held_bytes >> 20,
+                __atomic_load_n(&g_zone_boost_until_ms, __ATOMIC_RELAXED) > now, renderer);
+    hos_ps5_logfile("memory.txt", line);
+    {   /* (every line, the switch on or off: what an A/B of HOS_PS5_HEAP_GIVE_BACK compares) the game's pages taken again from
+           what was given back, all that was given back, and the frames */
+        void hos_vi_pace(int64_t *frames, int64_t *slow, double *worst_ms);   /* (host/nn_vi.c) */
+        int64_t frames = 0, slow = 0;
+        double worst = 0;
+        hos_vi_pace(&frames, &slow, &worst);
+        const uint64_t reused = __atomic_load_n(&reused_bytes, __ATOMIC_RELAXED),   /* (no wait for window_lock: a floor exit's) */
+                       given = __atomic_load_n(&decommitted_bytes, __ATOMIC_RELAXED);
+        size_t retained_dm = 0;
+        uint64_t released_dm = 0;
+        hos_ps5_free_units_stats(&retained_dm, &released_dm);
+        const uint64_t trim_runs = __atomic_load_n(&g_trim_runs, __ATOMIC_RELAXED);
+        if (dm_offset_allocator_on()) {
+            dm_pool_stats_t dm_st;
+            ps5_dm_pool_stats(&dm_st);
+            snprintf(line, sizeof line, "pool reused_mb=%llu decommitted_mb=%llu free_units_mb=%zu released_dm_mb=%llu trim_runs=%llu dm_slabs=%zu dm_slabs_mb=%zu dm_slabs_used_mb=%zu dm_released_slabs_mb=%llu frames=%lld slow_frames=%lld worst_ms=%.1f",
+                     (unsigned long long)(reused >> 20), (unsigned long long)(given >> 20),
+                     retained_dm >> 20, (unsigned long long)(released_dm >> 20), (unsigned long long)trim_runs,
+                     dm_st.small_slabs_count, dm_st.small_slabs_bytes >> 20, dm_st.small_used_bytes >> 20,
+                     (unsigned long long)(dm_st.released_slabs_bytes >> 20),
+                     (long long)frames, (long long)slow, worst);
+        } else {
+            snprintf(line, sizeof line, "pool reused_mb=%llu decommitted_mb=%llu free_units_mb=%zu released_dm_mb=%llu trim_runs=%llu frames=%lld slow_frames=%lld worst_ms=%.1f",
+                     (unsigned long long)(reused >> 20), (unsigned long long)(given >> 20),
+                     retained_dm >> 20, (unsigned long long)(released_dm >> 20), (unsigned long long)trim_runs,
+                     (long long)frames, (long long)slow, worst);
+        }
+        hos_ps5_logfile("memory.txt", line);
+        int hos_oot_heap_line(char *out, size_t cap), hos_oot_heap_top(char *out, size_t cap, int k);   /* (host/oot_heap_give_back.c) */
+        if (hos_oot_heap_line(line, sizeof line) > 0) hos_ps5_logfile("memory.txt", line);
+        if ((!strcmp(why, "after") || !strcmp(why, "floor")) && hos_oot_heap_top(line, sizeof line, 12) > 5)
+            hos_ps5_logfile("memory.txt", line);
+    }
+    extern int rx_vk_tags_wanted __attribute__((weak));   /* (gpu/vk/vk_texture.cpp: the renderer counts on its own thread) */
+    if (!strcmp(why, "after") && &rx_vk_tags_wanted) __atomic_store_n(&rx_vk_tags_wanted, 1, __ATOMIC_RELEASE);
 }
 
 static void *memory_floor_watch(void *unused) {
@@ -1337,11 +1599,23 @@ static void *memory_floor_watch(void *unused) {
     uint64_t last_progress_ms = zone_now_ms();
     int hang_logged = 0;
     ps5_write_crash_trace("BOOT_WATCHDOG_ACTIVE", 0);
+    MemSched sched = MEM_SCHED_INIT;
+    const uint64_t started_ms = zone_now_ms();
     for (;;) {
         uint64_t pieces = 0;
-        const uint64_t room = direct_room_now(&pieces);
+        uint64_t room = direct_room_now(&pieces);
+        if (free_units_keep_mb() >= 0 && (room >> 20) < 900) {
+            size_t retained = 0;
+            hos_ps5_free_units_stats(&retained, NULL);
+            if (retained > 0 && hos_ps5_trim_free_units(0) > 0)
+                room = direct_room_now(&pieces);
+        }
+        {   /* (logs/memory.txt, on its schedule) */
+            const char *why = mem_sched_due(&sched, zone_now_ms(), __atomic_exchange_n(&mem_zone_changed, 0, __ATOMIC_ACQ_REL));
+            if (why) mem_write(why, room, started_ms);
+        }
         if (room < (1ull << 30) && room >> 28 < low >> 28)
-            fprintf(stderr, "[ps5] memory floor: %llu MiB of direct memory free in %llu pieces (the title closes under %llu)\n",
+            hos_log("[ps5] memory floor: %llu MiB of direct memory free in %llu pieces (the title closes under %llu)",
                     (unsigned long long)(room >> 20), (unsigned long long)pieces, (unsigned long long)(floor >> 20));
         if (room < low) low = room;
         int64_t cur_p = __atomic_load_n(&g_last_present_seen, __ATOMIC_RELAXED);
@@ -1353,6 +1627,12 @@ static void *memory_floor_watch(void *unused) {
         } else if (cur_p > 30 && !hang_logged && (now_t - last_progress_ms) >= 2000ULL) {
             hang_logged = 1;
             ps5_write_crash_trace("GPU_FREEZE_2S", room >> 20);
+            hos_ps5_bug_report("freeze", "GPU_FREEZE_2S", "no frame for 2 s (the GPU stopped, or the game waits on it)");
+            /* (and what the last watched dispatch was given, when the probe watches a program: RX_VK_PROBE_PROG, or the
+               program of the last freeze; gpu/vk/vk_draw.cpp probe_dispatch) */
+            static char probe[ZONE_PROBE_LINE + 32];
+            memcpy(probe, "last before the freeze: ", 24);
+            if (zone_probe_take(probe + 24, sizeof probe - 24)) hos_ps5_trace_note(probe);
         }
         zone_boost_update_mem(room >> 20, floor >> 20);
         if (room < floor) {
@@ -1363,19 +1643,21 @@ static void *memory_floor_watch(void *unused) {
             struct ps5_heap_stats heap = {0};
             ps5_heap_stats(&heap);
             extern uint64_t radv_ps5_allocated_bytes;
-            fprintf(stderr, "[ps5] memory floor: %llu MiB free (largest piece %llu MiB, %llu pieces) is under the floor of %llu MiB: "
+            hos_log("[ps5] memory floor: %llu MiB free (largest piece %llu MiB, %llu pieces) is under the floor of %llu MiB: "
                     "closing the title before the console runs out (direct memory %llu MiB: guest pages %llu MiB, heap %llu MiB, "
-                    "the driver's buffers %llu MiB)\n",
+                    "the driver's buffers %llu MiB)",
                     (unsigned long long)(room >> 20), (unsigned long long)(largest >> 20), (unsigned long long)pieces,
                     (unsigned long long)(floor >> 20), (unsigned long long)(sceKernelGetDirectMemorySize() >> 20),
                     (unsigned long long)(committed_bytes >> 20), (unsigned long long)(heap.mapped_bytes >> 20),
                     (unsigned long long)(__atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) >> 20));
+            /* (after the breakdown: the report's log.txt then has it) */
+            hos_ps5_bug_report("crash", "MEMORY_FLOOR_EXIT", "the title closed itself: the console was running out of memory");
             {   /* (what the first start's pipeline build has under way, if it is building: gpu/vk/vk_draw.cpp) */
                 extern void rx_vk_inflight(char *out, size_t n) __attribute__((weak));
                 char inflight[1024];
                 if (rx_vk_inflight) {
                     rx_vk_inflight(inflight, sizeof inflight);
-                    if (inflight[0]) fprintf(stderr, "[ps5] memory floor: pipelines being built:%s\n", inflight);
+                    if (inflight[0]) hos_log("[ps5] memory floor: pipelines being built:%s", inflight);
                 }
             }
             {   /* (the start-up's shader preparation under way, gpu/vk/vk_main.cpp: no setting of the player's to blame, and the
@@ -1388,6 +1670,7 @@ static void *memory_floor_watch(void *unused) {
                     notify_player("Longshot ran out of memory and was closed to keep the console safe. Lower the resolution or "
                                   "turn off frame generation in the menu, then load your last save.");
             }
+            mem_write("floor", room, started_ms);
             hos_ps5_exit(3);
         }
         sceKernelUsleep(room < floor + (1600ull << 20) ? 15000 : 150000);
@@ -1396,6 +1679,7 @@ static void *memory_floor_watch(void *unused) {
 }
 /* (host/hos_main.c: after longshot_env.txt is read, which may set the floor) */
 void hos_ps5_memory_floor_start(void) {
+    asset_prefetch_on_zone(mem_on_zone);
     if (!floor_bytes()) {
         fprintf(stderr, "[ps5] memory floor: off (HOS_PS5_MEM_FLOOR_MB=0)\n");
         return;
@@ -1462,9 +1746,17 @@ static void *cpu_meter(void *unused) {
                keeps without using it (the units a decommit left, the rest of its current block)) */
             uint64_t pieces = 0;
             const uint64_t room = direct_room_now(&pieces), total = sceKernelGetDirectMemorySize();
-            pthread_mutex_lock(&window_lock);
-            const uint64_t kept = (uint64_t)free_count * UNIT, ahead = (uint64_t)(block_end - block_next);
-            pthread_mutex_unlock(&window_lock);
+            uint64_t kept = 0, ahead = 0;
+            if (dm_offset_allocator_on()) {
+                dm_pool_stats_t dm_st;
+                ps5_dm_pool_stats(&dm_st);
+                kept = dm_st.small_slabs_bytes - dm_st.small_used_bytes;
+            } else {
+                pthread_mutex_lock(&window_lock);
+                kept = (uint64_t)free_count * UNIT;
+                ahead = (uint64_t)(block_end - block_next);
+                pthread_mutex_unlock(&window_lock);
+            }
             if (getenv("HOS_PS5_ZERO_SCAN")) {
                 const double z0 = now_ms();
                 uint64_t ahead = 0;

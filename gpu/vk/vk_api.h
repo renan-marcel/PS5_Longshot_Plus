@@ -6,6 +6,7 @@
    carries Eden's shader recompiler (gpu/vk/eden, SPIR-V back end) and sirit. */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "../render/rx_nvn.h"   /* (the NVN objects and command records: C) */
@@ -14,7 +15,8 @@
 extern "C" {
 #endif
 
-#define MKWVK_API_VERSION 24
+#define MKWVK_API_VERSION 29
+struct HosModInfo;   /* (host/mods.h: the Mods tab's catalog entry) */
 enum { HOS_OPT_CHEAT_HEARTS = 32, HOS_OPT_CHEAT_FLIGHT, HOS_OPT_CHEAT_ACTION, HOS_OPT_CHEAT_CAMERA, HOS_OPT_CHEAT_SPEED };
 /* (longshot) the Gameplay tab's Text size (host/oot_text_size.c): 0 the game's, 1 110%, 2 125%, 3 150%, 4 175% */
 enum { HOS_OPT_TEXT_SIZE = 10 };
@@ -246,6 +248,22 @@ typedef struct MkwVkHost {
     int (*audio_output_info)(int index, char *id, int id_capacity, char *name, int name_capacity);
     void (*audio_output_select)(const char *id);
     int (*audio_output_state)(void);
+    /* (version 25, longshot) the Amiibo tab (host/amiibo_core.h) */
+    int (*amiibo_status)(void);   /* the device state (AMIIBO_STATE_*), -1 before the first Initialize */
+    void (*amiibo_select)(const uint8_t *id, const char *name);   /* the figure to touch next: its 8-byte ID and name; NULL id: none */
+    void (*amiibo_touch)(int on);   /* 1: touch the selected figure, 0: remove it */
+    void (*amiibo_config)(int emulation, int random_uid, int auto_touch);
+    /* (version 27) the emulated game's total and used memory, bytes (host/hos_mem.c); not the PC's RAM or GPU budget */
+    int (*memory_usage)(uint64_t *used, uint64_t *total);
+    /* (version 28) Audio menu microphone preview lifecycle and live RMS level [0..1] + state (0 off, 1 active, 2 muted/unavailable) */
+    void (*mic_preview)(int active);
+    int (*mic_level)(float *level, int *state);
+    /* Version 29: catalog refresh and preferences for the next start. The RomFS index stays fixed. */
+    const char *(*mods_root)(void);
+    void (*mods_refresh)(void);
+    int (*mods_count)(void);
+    int (*mods_info)(int index, struct HosModInfo *out);
+    int (*mods_set_enabled)(const char *id, int enabled, char *err, size_t err_cap);
 } MkwVkHost;
 
 /* One completed temporal-upscale sample; all zero while inactive. */
@@ -281,6 +299,9 @@ typedef struct MkwVkRenderer {
     void (*nvn_pool_created)(uint64_t gpu, uint64_t size);   /* a memory pool made (non-virtual): imported early */
     /* whether the GPU may use guest memory in [lo, hi) through an import (the host keeps such pages committed) */
     int (*guest_imported)(uint64_t lo, uint64_t hi);
+    /* (PS5) [lo, hi) (whole 64 KiB units) less what an import holds, each run left handed to free_run while no import can
+       start in it (host/oot_heap_give_back.c): the bytes an import holds */
+    uint64_t (*guest_discard)(uint64_t lo, uint64_t hi, void (*free_run)(void *ctx, uint64_t run_lo, uint64_t run_hi), void *ctx);
     /* virtual pages [gpu, gpu + size) mapped now are about to be unmapped or remapped (the old mapping still in place):
        what the GPU wrote into textures there goes into their memory first */
     void (*nvn_vmap_changing)(uint64_t gpu, uint64_t size);

@@ -16,6 +16,7 @@
 #endif
 #include "vram_compact.h"
 #include "vk_work.h"   // (last: RX_VK_RECORDER=defer drains before the destructions and the invalidate below)
+#include "zone_scratch.h"
 
 namespace mkwvk {
 
@@ -33,7 +34,11 @@ bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
     ci.instance = dev.instance;
     ci.vulkanApiVersion = VK_API_VERSION_1_3;
     ci.pVulkanFunctions = &f;
+#ifdef __PROSPERO__
+    ci.preferredLargeHeapBlockSize = 16ull << 20;   // (PS5: 16 MB blocks to halve stranded slack in buffer/heap blocks)
+#else
     ci.preferredLargeHeapBlockSize = 64ull << 20;   // (64 MB blocks: Eglantine found 256 MB ones wasted VRAM)
+#endif
     return vmaCreateAllocator(&ci, &vma) == VK_SUCCESS;
 }
 
@@ -49,7 +54,7 @@ bool image_pool_tried = false;
 // once empty: as textures were made smaller for lack of memory, 536 MB stayed free inside the 128 MB blocks (10 blocks
 // 1280 MB for 744 MB of images) while the game's next page found none, leaving Hyrule Castle Town)
 #ifdef __PROSPERO__
-constexpr unsigned kImageBlockMb = 32;
+constexpr unsigned kImageBlockMb = 16;
 #else
 constexpr unsigned kImageBlockMb = 128;
 #endif
@@ -227,6 +232,7 @@ bool image_compact_pass_end(uint64_t* freed_bytes, uint32_t* freed_blocks) {
 #ifdef __PROSPERO__
 extern "C" uint64_t hos_ps5_direct_room(void);   // (host/ps5/win32_ps5.c: the title's free direct memory in all)
 uint64_t ps5_tex_reserve();                      // (vk_texture.cpp: what is kept free for the game)
+int64_t ps5_memory_delta(int64_t safe, int64_t performance);   // (vk_texture.cpp: the Memory margin row)
 #endif
 bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& allocation, bool dedicated, bool target, bool textures) {
 #ifdef __PROSPERO__
@@ -234,9 +240,11 @@ bool create_image(const VkImageCreateInfo& ci, VkImage& image, VmaAllocation& al
     // moment the image does. In Hyrule Field 466 MB was free inside the blocks (640 MB of them for 382 MB of images, 416 for
     // 208 MB of render targets) while the game's next page found none; smaller images stay in the blocks, a memory object
     // each would be thousands)
-    if (!dedicated && (uint64_t)ci.extent.width * ci.extent.height * ci.extent.depth * ci.arrayLayers >= (256u << 10) &&
-        hos_ps5_direct_room() < ps5_tex_reserve())
-        dedicated = true;
+    if (!dedicated && (uint64_t)ci.extent.width * ci.extent.height * ci.extent.depth * ci.arrayLayers >= (256u << 10)) {
+        uint64_t used = 0, allowed = 0;
+        if (hos_ps5_direct_room() < ps5_tex_reserve() || (vram_usage(&used, &allowed) && allowed && used > allowed))
+            dedicated = true;
+    }
 #endif
     VmaAllocationCreateInfo ai{};
     ai.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
@@ -432,8 +440,11 @@ void vma_log_heaps() {
 /// already counted as the game's: the renderer grew to 3.3 GB of blocks with "8.3 of 8.6 GB" used while the game's next
 /// page found no memory.
 static uint64_t ps5_render_budget(uint64_t own) {
-    static const uint64_t cap = (getenv("HOS_PS5_RENDER_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RENDER_MB")) : 2560) << 20;
-    static const uint64_t reserve = (getenv("HOS_PS5_RESERVE_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RESERVE_MB")) : 2048) << 20;
+    static const uint64_t cap0 = (getenv("HOS_PS5_RENDER_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RENDER_MB")) : 2560) << 20;
+    static const uint64_t reserve0 = (getenv("HOS_PS5_RESERVE_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RESERVE_MB")) : 2048) << 20;
+    // (longshot) the Memory margin row, at once: Safe a smaller renderer and more kept for the game, Performance the other way
+    const uint64_t cap = (uint64_t)((int64_t)cap0 + ps5_memory_delta(-(256ll << 20), 256ll << 20));
+    const uint64_t reserve = (uint64_t)std::max<int64_t>((int64_t)reserve0 + ps5_memory_delta(256ll << 20, -(256ll << 20)), 512ll << 20);
     const uint64_t free_now = hos_ps5_direct_room();
     const uint64_t room = own + (free_now > reserve ? free_now - reserve : 0);
     return std::min(cap, room);
@@ -506,3 +517,34 @@ bool system_heap_usage(uint64_t* used, uint64_t* budget) {
 }
 
 } // namespace mkwvk
+
+#ifdef __PROSPERO__
+#include "vk_texture.h"   // (texture_count, texture_bytes)
+namespace mkwvk {
+uint64_t mirror_bytes_now();   // (vk_memory.cpp: the mirrors' VRAM)
+}
+/// (PS5, host/ps5/win32_ps5.c's logs/memory.txt) the renderer's own memory: its VMA blocks and what they hold (every heap),
+/// textures (count, bytes) and mirrors, as one key=value run. Read from the watch thread with no lock: the counts are a
+/// moment's, which a log line is
+extern "C" void rx_vk_memory_stats(char* out, size_t n) {
+    using namespace mkwvk;
+    uint64_t blocks = 0, allocs = 0;
+    if (vma) {
+        VmaBudget b[VK_MAX_MEMORY_HEAPS]{};
+        vmaGetHeapBudgets(vma, b);
+        for (uint32_t h = 0; h < dev.memory.memoryHeapCount; h++) blocks += b[h].statistics.blockBytes, allocs += b[h].statistics.allocationBytes;
+    }
+    uint64_t ev_tex = 0, ev_bytes = 0;
+    rx_vk_zone_evict_stats(&ev_tex, &ev_bytes);
+    snprintf(out, n, "vma_block_mb=%llu vma_alloc_mb=%llu tex_n=%llu tex_mb=%llu mirror_mb=%llu "
+             "arena_committed_mb=%llu arena_reserved_mb=%llu arena_peak_mb=%llu%s "
+             "zone_evicted_tex=%llu zone_evicted_mb=%llu",
+             (unsigned long long)(blocks >> 20), (unsigned long long)(allocs >> 20), (unsigned long long)texture_count(),
+             (unsigned long long)(texture_bytes() >> 20), (unsigned long long)(mirror_bytes_now() >> 20),
+             (unsigned long long)(zone_scratch_committed_bytes() >> 20),
+             (unsigned long long)(zone_scratch_reserved_bytes() >> 20),
+             (unsigned long long)(zone_scratch_peak_bytes() >> 20),
+             zone_scratch_error() ? " arena_err=1" : "",
+             (unsigned long long)ev_tex, (unsigned long long)(ev_bytes >> 20));
+}
+#endif

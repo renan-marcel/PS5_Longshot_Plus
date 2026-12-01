@@ -28,6 +28,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include "zone_scratch.h"
 #include <thread>
 #include <tuple>
 #include <unordered_set>
@@ -41,6 +42,7 @@
 #include "vk_dump.h"
 #include "vk_jobs.h"
 #include "texture_budget.h"
+#include "ps5_tex_tier.h"   // (PS5: the texture size the free memory allows now)
 #include "zone_boost.h"
 
 #include <span>
@@ -80,11 +82,55 @@ namespace mkwvk {
 // of play). So the last HOS_PS5_TEX_RESERVE_MB of free memory (1024) are the game's: below that a decoded ASTC texture, the
 // renderer's largest kind and the only one a level may be left out of, is made at 128 texels at most (32 below half of it),
 // and evict_textures makes it again at its own size once more than the reserve and a quarter is free.
+/// (longshot) The Memory margin row (opts.ps5_memory): what it moves the reserves by. Safe keeps 400 MB more for the game,
+/// Performance 300 MB less (vk_vma.cpp moves the renderer's own the same way)
+/// (longshot) A PS5 Pro (its profile's renderer of 3200 MB and up): a base PS5's kernel panicked out of memory, and a panic
+/// restores that console to its factory state, so the rows' riskier choices (1024 textures, Performance) are the Pro's only
+bool ps5_is_pro() {
+    static const bool pro = getenv("HOS_PS5_RENDER_MB") && atoi(getenv("HOS_PS5_RENDER_MB")) >= 3200;
+    return pro;
+}
+int64_t ps5_memory_delta(int64_t safe, int64_t performance) {
+    return opts.ps5_memory == 1 ? safe : opts.ps5_memory == 2 && ps5_is_pro() ? performance : 0;
+}
 uint64_t ps5_tex_reserve() {   // (vk_vma.cpp asks too)
     static const uint64_t v = (uint64_t)(getenv("HOS_PS5_TEX_RESERVE_MB") ? atoi(getenv("HOS_PS5_TEX_RESERVE_MB")) : 2200) << 20;
-    return v;
+    const int64_t r = (int64_t)v + ps5_memory_delta(400ll << 20, -(150ll << 20));
+    return r > (512ll << 20) ? (uint64_t)r : 512ull << 20;
 }
 static std::atomic<uint64_t> ps5_pressed_n{0}, ps5_restored_n{0};
+// (longshot) The size by free memory (ps5_tex_tier.h): RX_VK_TEX_ROOMY_DIM, 0 (off) unless the profile sets it
+uint32_t ps5_tex_roomy_dim() {   // (the Texture size row's Auto only: its 512 and 1024 are fixed, ps5_row_low)
+    static const uint32_t v = getenv("RX_VK_TEX_ROOMY_DIM") ? (uint32_t)atoi(getenv("RX_VK_TEX_ROOMY_DIM")) : 0;
+    return opts.ps5_textures ? 0 : v;
+}
+/// (longshot) The Texture size row (opts.ps5_textures): Auto keeps RX_VK_TEX_MAX_DIM (and the size by free memory over it),
+/// 512 and 1024 fix the limit
+uint32_t ps5_row_low(uint32_t low) {
+    return opts.ps5_textures == 1 ? 512u : opts.ps5_textures == 2 && ps5_is_pro() ? std::max(low, 1024u) : low;
+}
+static std::atomic<bool> ps5_roomy_state{false};
+static std::atomic<uint64_t> ps5_tier_up_n{0}, ps5_tier_down_n{0};
+/// Whether the title's free memory is roomy now (with the line's hysteresis), said in the log each time it changes
+bool ps5_roomy_now() {
+    if (!ps5_tex_roomy_dim()) return false;
+    static tex_tier::Line line = [] {
+        tex_tier::Line l;
+        if (const char* m = getenv("RX_VK_TEX_ROOMY_MB")) l.margin = (uint64_t)atoi(m) << 20;
+        if (const char* h = getenv("RX_VK_TEX_ROOMY_HYST_MB")) l.hysteresis = (uint64_t)atoi(h) << 20;
+        return l;
+    }();
+    line.reserve = ps5_tex_reserve();   // (each time: the Memory margin row moves it)
+    const uint64_t room = hos_ps5_direct_room();
+    bool was = ps5_roomy_state.load(std::memory_order_relaxed);
+    const bool now = tex_tier::roomy(was, room, line);
+    if (now != was && ps5_roomy_state.compare_exchange_strong(was, now))
+        logf("vk: %llu MB free (%llu kept for the game): textures %s now (%llu made again larger so far, %llu smaller)",
+             (unsigned long long)(room >> 20), (unsigned long long)(line.reserve >> 20),
+             now ? "up to RX_VK_TEX_ROOMY_DIM" : "back to RX_VK_TEX_MAX_DIM", (unsigned long long)ps5_tier_up_n.load(),
+             (unsigned long long)ps5_tier_down_n.load());
+    return now;
+}
 #endif
 namespace {
 
@@ -1071,6 +1117,34 @@ const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scrat
     return scratch.data();
 }
 
+/// Same as guest_bytes, backed by ZoneScratchScope to avoid large contiguous heap allocations on PS5.
+const uint8_t* guest_bytes_scratch(uint64_t gpu, uint64_t n, ZoneScratchScope& scope, ScratchBuf<uint8_t>& scratch) {
+    uint64_t avail = 0;
+    const uint8_t* p = host->gpu_ptr(gpu, &avail);
+    if (p && avail >= n) return gpu < (1ull << 40) ? memory_as_submitted(gpu, p, n, scope, scratch) : p;
+    if (n >= (32u << 20)) {
+        scratch.resize(scope, n);
+        const uint32_t nt = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u);
+        const uint64_t per = ((n + nt - 1) / nt + 0xFFFF) & ~0xFFFFull;
+        std::vector<std::thread> pool;
+        auto part = [&](uint32_t t) {
+            const uint64_t a = (uint64_t)t * per, b = std::min(n, a + per);
+            for (uint64_t at = a; at < b; at += 0x10000)
+                if (!host->gpu_read(gpu + at, scratch.data() + at, std::min<uint64_t>(0x10000, b - at)))
+                    std::memset(scratch.data() + at, 0, std::min<uint64_t>(0x10000, b - at));
+        };
+        for (uint32_t t = 1; t < nt; t++) pool.emplace_back([&part, t] { helper_thread_start(), part(t); });
+        part(0);
+        for (std::thread& t : pool) t.join();
+        return scratch.data();
+    }
+    scratch.assign_zero(scope, n);
+    if (!host->gpu_read(gpu, scratch.data(), n)) {
+        for (uint64_t at = 0; at < n; at += 0x10000) host->gpu_read(gpu + at, scratch.data() + at, std::min<uint64_t>(0x10000, n - at));
+    }
+    return scratch.data();
+}
+
 void widen_rows(uint8_t* dst, const uint8_t* src, size_t texels, int from, int to) {
     const int comp = from / 3;
     for (size_t i = 0; i < texels; i++) {
@@ -1130,12 +1204,13 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         astc_fail = "no staging memory for its ASTC blocks";
         return false;
     }
-    std::vector<uint8_t> scratch;
+    ZoneScratchScope astc_scope;
+    ScratchBuf<uint8_t> scratch;
     for (size_t k = 0; k < layers.size(); k++) {
         const uint64_t at = (uint64_t)layers[k] * layer_size + tail0;
         if (at >= total) continue;
         const uint64_t n = std::min(tail, total - at);
-        std::memcpy(s.data + k * tail, guest_bytes(tex.gpu + at, n, scratch), n);
+        std::memcpy(s.data + k * tail, guest_bytes_scratch(tex.gpu + at, n, astc_scope, scratch), n);
     }
     const uint64_t staged = tail * layers.size();
     flush_mapped_range(s.allocation, s.offset, staged);   // (encoded blocks read by the GPU decoder, not necessarily coherent)
@@ -1673,7 +1748,6 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
     const uint32_t copy_layers = tex.type == VK_IMAGE_TYPE_3D ? 1 : tex.layers;
     const VkImageAspectFlags aspect = tex.aspect;
     std::vector<VkBufferImageCopy> copies;
-    std::vector<uint8_t> scratch, lin;
     VkBuffer buffer = VK_NULL_HANDLE;
     for (uint32_t level = 0; level < tex.levels; level++) {
         const LevelGeo g = level_geo(tex, level);
@@ -1692,7 +1766,9 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
             if (!dirty || linear || tex.astc || widen_from || g.td > 1 || g.tile_d) {
                 runs.push_back({0, nrows});
             } else {
-                std::vector<uint8_t> mark(nrows, 0);
+                ZoneScratchScope mark_scope;
+                ScratchBuf<uint8_t> mark;
+                mark.assign_zero(mark_scope, nrows);
                 for (const auto& r : *dirty) {
                     const uint64_t lo = std::max(r.first, src_off), hi = std::min(r.second, src_off + span);
                     if (lo >= hi) continue;
@@ -1708,6 +1784,8 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 }
             }
             for (const auto& [row0, nrow] : runs) {
+                ZoneScratchScope run_scope;
+                ScratchBuf<uint8_t> lin, pad_buf, scratch;
                 const uint32_t y0 = row0 * rows_per;                       // (blocks)
                 const uint32_t th = std::min(g.th - y0, nrow * rows_per);   // (blocks)
                 const uint64_t block_bytes = (uint64_t)g.tw * th * g.td * src_bpb;
@@ -1724,10 +1802,10 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                 }
                 buffer = st.buffer;
                 uint8_t* out = st.data;
-                uint8_t* blocks = (tex.astc || widen_from) ? (lin.resize(block_bytes), lin.data()) : out;
+                uint8_t* blocks = (tex.astc || widen_from) ? (lin.resize(run_scope, block_bytes), lin.data()) : out;
                 if (linear) {
                     const uint64_t row = (uint64_t)g.tw * src_bpb;
-                    const uint8_t* src = guest_bytes(tex.gpu + src_off, (uint64_t)stride * (g.th - 1) + row, scratch);
+                    const uint8_t* src = guest_bytes_scratch(tex.gpu + src_off, (uint64_t)stride * (g.th - 1) + row, run_scope, scratch);
                     for (uint32_t y = 0; y < g.th; y++) std::memcpy(blocks + y * row, src + (uint64_t)y * stride, row);
                 } else {
                     // (suyu's unswizzle reads the whole swizzled span without bounds checks: a span the storage
@@ -1746,11 +1824,11 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                     const uint8_t* src = nullptr;
                     if (gather_parts) {
                     } else if (from < total && total - from >= need) {
-                        src = guest_bytes(tex.gpu + from, need, scratch);
+                        src = guest_bytes_scratch(tex.gpu + from, need, run_scope, scratch);
                     } else {
-                        scratch.assign(need, 0);
-                        if (from < total) host->gpu_read(tex.gpu + from, scratch.data(), total - from);
-                        src = scratch.data();
+                        pad_buf.assign_zero(run_scope, need);
+                        if (from < total) host->gpu_read(tex.gpu + from, pad_buf.data(), total - from);
+                        src = pad_buf.data();
                     }
                     const auto u0 = std::chrono::steady_clock::now();
                     if (nthreads > 1) {
@@ -1821,9 +1899,9 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                     const uint64_t row = (uint64_t)g.tw * out_bpb;   // (bytes of a row of blocks)
                     const uint32_t tbw = std::max(1u, gr.width / bw);   // (blocks across a sparse block)
                     const uint32_t ntx = (g.tw + tbw - 1) / tbw;
-                    std::vector<uint8_t> hit;   // (sparse block rows x columns this reaches)
+                    ScratchBuf<uint8_t> hit;   // (sparse block rows x columns this reaches)
                     const uint32_t ty0 = y0 * bh / gr.height, ty1 = ((y0 + th) * bh - 1) / gr.height;
-                    hit.assign((size_t)(ty1 - ty0 + 1) * ntx, 0);
+                    hit.assign_zero(run_scope, (size_t)(ty1 - ty0 + 1) * ntx);
                     if (level < tex.sparse_req.imageMipTailFirstLod) {
                         for (uint32_t br = 0; br < th; br++) {
                             const uint8_t* p = out + br * row;
@@ -1848,7 +1926,7 @@ bool upload_inner(Texture& tex, const Ranges* dirty) {
                             std::memcpy(&v, out + i, 8);
                             any |= v;
                         }
-                        if (any) hit.assign(hit.size(), 1);
+                        if (any && !hit.empty()) std::memset(hit.data(), 1, hit.size());
                     }
                     bool some = false;
                     for (uint32_t ty = 0; ty < ty1 - ty0 + 1; ty++)
@@ -2110,7 +2188,18 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         // 8192 x 8192 x 68 ASTC: 24 GB as RGBA8)
         const bool small_mips = low_vram_texture_mips();
         static const char* dim_env = getenv("RX_VK_TEX_MAX_DIM");
-        const uint32_t max_dim = dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048;
+#ifdef __PROSPERO__
+        const uint32_t max_dim_low = ps5_row_low(dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048);
+#else
+        const uint32_t max_dim_low = dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048;
+#endif
+#ifdef __PROSPERO__
+        // (longshot) PS5: wider while the title's free memory is roomy (RX_VK_TEX_ROOMY_DIM; ps5_tex_tier.h)
+        const bool roomy_now = astc && ps5_roomy_now();
+        const uint32_t max_dim = astc ? tex_tier::dim_now(max_dim_low, ps5_tex_roomy_dim(), roomy_now) : max_dim_low;
+#else
+        const uint32_t max_dim = max_dim_low;
+#endif
         static const uint64_t max_bytes = (uint64_t)(getenv("RX_VK_TEX_MAX_MB") ? atoi(getenv("RX_VK_TEX_MAX_MB")) : 1536) << 20;
         const bool blocks = !astc && (is_bc(x.format) || is_astc(x.format));
         const uint32_t texel = astc ? 4 : blocks ? bpb : std::max(1, bpb / std::max(1, bw * bh));
@@ -2142,6 +2231,9 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                (std::max(x.width, x.height) >> x.skip) > max_dim)
             x.skip++;
 #ifdef __PROSPERO__
+        if (astc && !x.sparse)   // (which size it was made at, for the passes that make it again: evict_textures)
+            x.tier = tex_tier::tier_of(std::max(x.width, x.height), bytes_at(0) > skip_from, max_dim_low, ps5_tex_roomy_dim(),
+                                       roomy_now);
         if (astc && !x.sparse) {   // (memory short: small for now, ps5_tex_reserve)
             const uint64_t room = hos_ps5_direct_room(), reserve = ps5_tex_reserve();
             const uint32_t cap = room < reserve / 2 ? 32 : 128;
@@ -3359,11 +3451,13 @@ bool flush_finish(Flush& f, bool gpu_ok) {
     if (ok && !flush_uncached()) invalidate_mapped(f.alloc, total);
     // (only_untouched: the memory as it is now, whatever the page generations know of it yet. The texels are staged
     // against this snapshot and go in at the end, compared with it word by word: publish below)
-    std::vector<uint8_t> was, staged;
+    ZoneScratchScope flush_scope;
+    ScratchBuf<uint8_t> was;
+    std::vector<uint8_t> staged;
     struct Piece { uint64_t gpu, at, n; };   // (staged[at, at + n) for guest memory at gpu)
     std::vector<Piece> pieces;
     if (ok && f.only_untouched) {
-        was.resize((size_t)t.guest_size);
+        was.resize(flush_scope, (size_t)t.guest_size);
         if (!host->gpu_read(t.gpu, was.data(), was.size()) || !drawn_writeback::may_write(was.data(), was.size(), t.written_back_hash))
             ok = false, f.touched = true;
     }
@@ -3418,10 +3512,13 @@ bool flush_finish(Flush& f, bool gpu_ok) {
     // the memory is as the guest has it
     const auto publish = [&] {
         if (!ok || !f.only_untouched) return;
-        std::vector<uint8_t> again(was.size());
-        bool same = host->gpu_read(t.gpu, again.data(), again.size()) && again == was;
+        ScratchBuf<uint8_t> again;
+        again.resize(flush_scope, was.size());
+        bool same = host->gpu_read(t.gpu, again.data(), again.size()) &&
+                    (was.empty() || std::memcmp(again.data(), was.data(), was.size()) == 0);
         if (same) {
-            std::vector<uint8_t> went(staged.size());   // (the bytes that went in: the undo takes out those only)
+            ScratchBuf<uint8_t> went;   // (the bytes that went in: the undo takes out those only)
+            went.assign_zero(flush_scope, staged.size());
             for (const Piece& p : pieces)
                 same &= guest_swap(p.gpu, was.data() + (p.gpu - t.gpu), staged.data() + p.at, p.n, went.data() + p.at);
             if (!same)
@@ -3458,12 +3555,13 @@ bool flush_finish(Flush& f, bool gpu_ok) {
         return ok;
     }
     if (ok) {
-        std::vector<uint8_t> sw;
         for (const Part& p : parts) {
+            ZoneScratchScope part_scope;
+            ScratchBuf<uint8_t> sw;
             const uint64_t at = t.gpu + p.g.offset + (uint64_t)p.layer * t.L.layer_size;
             if (p.g.offset + (uint64_t)p.layer * t.L.layer_size >= t.guest_size) continue;
             const uint64_t span = std::min<uint64_t>(p.g.swizzled, t.guest_size - p.g.offset - (uint64_t)p.layer * t.L.layer_size);
-            sw.assign(std::max<uint64_t>(p.g.swizzled, span), 0);
+            sw.assign_zero(part_scope, std::max<uint64_t>(p.g.swizzled, span));
             // (what is there: the padding between texels kept)
             if (f.only_untouched) std::memcpy(sw.data(), was.data() + (at - t.gpu), (size_t)span);
             else host->gpu_read(at, sw.data(), span);
@@ -4300,7 +4398,93 @@ uint64_t linux_pressure_shortfall(uint64_t* seq) {
     return linux_shortfall_bytes.load(std::memory_order_acquire);
 }
 
+#ifdef __PROSPERO__
+}   // namespace mkwvk
+extern "C" {
+int rx_vk_tags_wanted;   // (host/ps5/win32_ps5.c: 5 s after a zone change, count the textures by the file they came from)
+typedef struct { uint64_t tagged_n, tagged_bytes, untagged_n, untagged_bytes, unwanted_n, unwanted_bytes; } AssetTagTally;
+void asset_tags_tally(AssetTagTally* t, uint64_t storage, uint64_t bytes, int (*wanted)(const char* path));   // (host/asset_tags.c)
+void asset_tags_line(const AssetTagTally* t, char* line, size_t cap);
+int asset_prefetch_zone_wanted(const char* path);   // (host/ps5/asset_prefetch.c)
+void hos_ps5_logfile(const char* name, const char* line);   // (host/ps5/ps5_logfile.c)
+}
+namespace mkwvk {
+/// (PS5) the textures by the file they came from (host/asset_tags.h), on the renderer's thread, which owns the table: logging
+/// only (logs/memory.txt), what a zone change leaves that the new zone does not want
+static void tags_count() {
+    AssetTagTally t{};
+    for (const auto& kv : textures) {
+        const Texture* tex = kv.second.get();
+        if (tex && tex->guest) asset_tags_tally(&t, tex->guest, tex->guest_size, asset_prefetch_zone_wanted);
+    }
+    char line[256];
+    asset_tags_line(&t, line, sizeof line);
+    hos_ps5_logfile("memory.txt", line);
+}
+#endif
+
+}   // namespace mkwvk
+#ifndef _WIN32
+extern "C" {
+int asset_prefetch_zone_wanted_for(int zone_idx, const char* path) __attribute__((weak));
+int asset_tags_lookup(uint64_t addr) __attribute__((weak));
+const char* asset_tags_path(int id) __attribute__((weak));
+}
+#endif
+namespace mkwvk {
+
+static std::atomic<int> g_pending_zone_evict{-1};
+static std::atomic<uint64_t> g_zone_evicted_tex{0};
+static std::atomic<uint64_t> g_zone_evicted_bytes{0};
+
+static void evict_unwanted_zone(int target_zone, uint64_t completed) {
+#ifndef _WIN32
+    if (target_zone < 0 || !asset_prefetch_zone_wanted_for || !asset_tags_lookup || !asset_tags_path) return;
+    uint32_t evicted_count = 0;
+    uint64_t evicted_bytes = 0;
+    for (auto it = textures.begin(); it != textures.end();) {
+        Texture* tex = it->second.get();
+        if (!tex || !tex->guest || tex->gpu_written) {
+            ++it;
+            continue;
+        }
+        if (tex->last_value > completed || (rec_value && tex->last_value == rec_value)) {
+            ++it;
+            continue;
+        }
+        const int tag_id = asset_tags_lookup(tex->guest);
+        if (tag_id <= 0) {
+            ++it;
+            continue;
+        }
+        const char* path = asset_tags_path(tag_id);
+        if (!path || !*path || asset_prefetch_zone_wanted_for(target_zone, path) != 0) {
+            ++it;
+            continue;
+        }
+        const uint64_t sz = tex->bytes + tex->pad;
+        destroy_later(*tex);
+        forget_gpu(tex);
+        it = textures.erase(it);
+        evicted_count++;
+        evicted_bytes += sz;
+    }
+    if (evicted_count > 0) {
+        g_zone_evicted_tex.fetch_add(evicted_count, std::memory_order_relaxed);
+        g_zone_evicted_bytes.fetch_add(evicted_bytes, std::memory_order_relaxed);
+        logf("[ZONE_EVICT] target_zone=%d evicted_tex=%u evicted_mb=%u",
+             target_zone, evicted_count, (unsigned)(evicted_bytes >> 20));
+    }
+#else
+    (void)target_zone;
+    (void)completed;
+#endif
+}
+
 void texture_frame(uint64_t completed) {
+#ifdef __PROSPERO__
+    if (__atomic_exchange_n(&rx_vk_tags_wanted, 0, __ATOMIC_ACQ_REL)) tags_count();
+#endif
     const TraceTimer timed{st_texture_frame_ns};   // (longshot: the frame trace's tex_frame_ms)
     upload_frame_report();
     frame_upload_ns.store(0, std::memory_order_relaxed);
@@ -4314,6 +4498,8 @@ void texture_frame(uint64_t completed) {
                  (long long)st_deferred.load(std::memory_order_relaxed));
     }
     completed_value = completed;
+    const int pending_zone = g_pending_zone_evict.exchange(-1, std::memory_order_acq_rel);
+    if (pending_zone >= 0) evict_unwanted_zone(pending_zone, completed);
     frame_no++;
     drawn_writeback_frame();
     {   // (staging arenas the GPU is done with, beyond 256 MB of them, and any over 64 MB: freed. A scene change stages
@@ -4938,9 +5124,12 @@ void texture_frame(uint64_t completed) {
         }
 #ifdef __PROSPERO__
     const uint64_t ps5_room_now = hos_ps5_direct_room();
-    const bool ps5_emergency = ps5_room_now < (1152ULL << 20);
+    const bool ps5_emergency = ps5_room_now < std::max<uint64_t>(1152ULL << 20, ps5_tex_reserve()) || (known && allowed && used > allowed);
     const bool ps5_critical = ps5_room_now < (512ULL << 20);
-    const uint64_t ps5_emergency_goal = ps5_emergency ? ((1408ULL << 20) - ps5_room_now) : 0;
+    const uint64_t ps5_emergency_goal = ps5_emergency
+        ? std::max<uint64_t>(ps5_room_now < (1408ULL << 20) ? ((1408ULL << 20) - ps5_room_now) : 0,
+                             (known && allowed && used > allowed) ? (used - allowed) : 0)
+        : 0;
     size_t ps5_emergency_evicted = 0;
 #else
     const bool ps5_emergency = false;
@@ -4952,10 +5141,10 @@ void texture_frame(uint64_t completed) {
         // (total_bytes can have drifted below the textures' sum (destroy_later clamps it): the chosen ones' bytes past it mean the
         // budget is met, not a wrapped difference that never is)
         const bool budget_met = !sweep && !by_hold && (pending_bytes >= total_bytes || total_bytes - pending_bytes <= budget / 8 * 7);
-        const bool emergency_met = !ps5_emergency || pending_bytes >= ps5_emergency_goal || ps5_emergency_evicted >= 32;
+        const bool emergency_met = !ps5_emergency || pending_bytes >= ps5_emergency_goal || ps5_emergency_evicted >= 256;
         if ((budget_met && emergency_met) ||
             (!ps5_emergency && frame_no - last < need_dead) ||
-            (ps5_emergency && frame_no - last < 15))
+            (ps5_emergency && frame_no - last < 6))
             break;
         const bool shifted = drawn_over_shifted(tex);
         if (!ps5_emergency && frame_no - last < need_unused && !shifted) continue;   // (younger: only a dead transient target goes)
@@ -5056,6 +5245,24 @@ void texture_frame(uint64_t completed) {
             evict.push_back({tex, false, false, false});
             n++, ps5_restored_n++;
         }
+    }
+    // (longshot) the size by free memory (ps5_tex_tier.h): while memory is roomy the textures made at RX_VK_TEX_MAX_DIM are
+    // made again at RX_VK_TEX_ROOMY_DIM, the most recently used first, two every ten presents; while it is not, the ones made
+    // roomy are made again at RX_VK_TEX_MAX_DIM, the least recently used first, sixteen at a time. The same exclusions
+    if (ps5_tex_roomy_dim() && !zone_boost_active()) {
+        const bool roomy = ps5_roomy_now();
+        int n = 0;
+        const int most = roomy ? 2 : 16;
+        auto take = [&](Texture* tex) {
+            if (!tex_tier::remake(tex->tier, roomy) || tex->gpu_written || tex->released || tex->last_value > completed) return;
+            if (std::any_of(evict.begin(), evict.end(), [&](const Evict& e) { return e.tex == tex; })) return;
+            evict.push_back({tex, false, false, false});
+            n++, (roomy ? ps5_tier_up_n : ps5_tier_down_n)++;
+        };
+        if (roomy)
+            for (auto it = order.rbegin(); it != order.rend() && n < most; ++it) take(it->second);
+        else
+            for (auto it = order.begin(); it != order.end() && n < most; ++it) take(it->second);
     }
 #endif
     evict_reason::Tally tally;                     // (why each one goes: the retired line below)
@@ -5286,3 +5493,14 @@ void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
 }
 
 } // namespace mkwvk
+
+extern "C" void rx_vk_evict_unwanted_zone(int target_zone) {
+    static const bool enabled = env_on("LONGSHOT_ZONE_TEX_EVICT");
+    if (!enabled || target_zone < 0) return;
+    mkwvk::g_pending_zone_evict.store(target_zone, std::memory_order_release);
+}
+
+extern "C" void rx_vk_zone_evict_stats(uint64_t* out_tex_count, uint64_t* out_bytes) {
+    if (out_tex_count) *out_tex_count = mkwvk::g_zone_evicted_tex.load(std::memory_order_relaxed);
+    if (out_bytes) *out_bytes = mkwvk::g_zone_evicted_bytes.load(std::memory_order_relaxed);
+}

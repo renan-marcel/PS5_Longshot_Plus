@@ -18,6 +18,7 @@
 #include <vector>
 #include <condition_variable>
 #include "vk_menu.h"
+#include "zone_scratch.h"
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
@@ -1439,33 +1440,45 @@ bool overlay_off() {
 }
 std::atomic<int64_t> st_overlaid{0}, st_differed{0};   // (pages read from the shadow; of them, ones guest memory had changed)
 
-const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch) {
+template<typename CopyFn>
+static const uint8_t* memory_as_submitted_impl(uint64_t guest, const uint8_t* live, uint64_t n, CopyFn&& copy_live) {
     if (!n || !shadow_n.load(std::memory_order_relaxed) || overlay_off()) return live;
     std::lock_guard lk(shadow_mu);
-    bool any = false;
+    uint8_t* dst = nullptr;
     for (uint64_t r = guest >> 21; r <= (guest + n - 1) >> 21; r++) {
         if (!shadow_regions.count((uint32_t)r)) continue;
         const uint64_t p0 = std::max(guest >> 12, r << 9), p1 = std::min((guest + n + 4095) >> 12, (r + 1) << 9);
         for (uint64_t p = p0; p < p1; p++) {
             auto it = shadow.find((uint32_t)p);
             if (it == shadow.end()) continue;
-            if (!any) {
-                any = true;
-                if (scratch.data() != live) scratch.assign(live, live + n);
-            }
+            if (!dst) dst = copy_live();
             const uint64_t a = std::max(p << 12, guest), b = std::min((p + 1) << 12, guest + n);
             st_overlaid++;
-            if (std::memcmp(scratch.data() + (a - guest), it->second.b.get() + (a - (p << 12)), b - a)) st_differed++;
-            std::memcpy(scratch.data() + (a - guest), it->second.b.get() + (a - (p << 12)), b - a);
+            if (std::memcmp(dst + (a - guest), it->second.b.get() + (a - (p << 12)), b - a)) st_differed++;
+            std::memcpy(dst + (a - guest), it->second.b.get() + (a - (p << 12)), b - a);
         }
     }
     static std::atomic<int64_t> served{0};
-    if (any && served.fetch_add(1) % 2000 == 0)
+    if (dst && served.fetch_add(1) % 2000 == 0)
         logf("vk: texture storage read as submitted (%lld times; %lld pages from the copies, %lld of them rewritten in "
              "guest memory since their submit; %zu pages kept, %zu spans, %llu MB)", (long long)served.load(),
              (long long)st_overlaid.load(), (long long)st_differed.load(), shadow.size(), tex_spans.size(),
              (unsigned long long)(tex_merged_bytes >> 20));
-    return any ? scratch.data() : live;
+    return dst ? dst : live;
+}
+
+const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, std::vector<uint8_t>& scratch) {
+    return memory_as_submitted_impl(guest, live, n, [&]() -> uint8_t* {
+        if (scratch.data() != live) scratch.assign(live, live + n);
+        return scratch.data();
+    });
+}
+
+const uint8_t* memory_as_submitted(uint64_t guest, const uint8_t* live, uint64_t n, ZoneScratchScope& scope, ScratchBuf<uint8_t>& scratch) {
+    return memory_as_submitted_impl(guest, live, n, [&]() -> uint8_t* {
+        if (scratch.data() != live) scratch.assign_copy(scope, live, n);
+        return scratch.data();
+    });
 }
 
 void memory_drop_shadow(uint64_t guest, uint64_t size) {
@@ -3371,6 +3384,8 @@ bool sparse_bind_infos(std::vector<VkSparseBufferMemoryBindInfo>& infos, uint64_
     return res == VK_SUCCESS;
 }
 } // namespace
+/// (longshot, PS5's logs/memory.txt: vk_vma.cpp rx_vk_memory_stats) the mirrors' VRAM now
+uint64_t mirror_bytes_now() { return __atomic_load_n(&mirror_bytes, __ATOMIC_RELAXED); }
 /// (longshot, RX_VK_MIRROR_SPARSE) The wait a submission of recordings takes for the sparse mirrors' binds before it, on the
 /// GPU; false: none yet (dev.present_mu held, as the binds are made)
 bool memory_sparse_wait(VkSemaphoreSubmitInfo* w) {
@@ -3979,33 +3994,71 @@ struct DeadImport { VkBuffer buffer; VkDeviceMemory memory; uint64_t value; uint
 std::deque<DeadImport> dead_imports;
 
 extern std::deque<std::map<uint64_t, Pool>::node_type> evicted_pools;   // (imports_give_back's, below)
-int memory_guest_imported(uint64_t lo, uint64_t hi) {
-    if (hi <= lo) return 0;
-    std::lock_guard lk(pools_mu);
+/// Every import the GPU may still use that overlaps [lo, hi), each as its own span to seen(span_lo, span_hi), which returns
+/// true to stop; true when it stopped. Every kind is here, and only here: memory_guest_imported and memory_guest_discard
+/// both ask it (pools_mu and bg_mu held, in that order)
+template <class Seen>
+bool import_spans_locked(uint64_t lo, uint64_t hi, Seen&& seen) {
     auto it = imported.lower_bound(hi);   // (pools by lo: those starting below hi, the last ones checked first)
     while (it != imported.begin()) {
         --it;
-        if (it->second.hi > lo) return 1;
+        if (it->second.hi > lo && seen(it->second.lo, it->second.hi)) return true;
         if (import_reach::beyond(live_reach, it->second.lo, lo)) break;   // (none further down reaches lo: import_reach.h)
     }
     for (const auto& nh : retired_pools)
-        if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
+        if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi && seen(nh.mapped().lo, nh.mapped().hi)) return true;
     // (longshot, 11-13) and the idle pools given back (imports_give_back) whose memory is not freed yet: waiting for the GPU, or
     // for their wait on AMD and Intel. Not counted, the game's freed pages under them were decommitted while the driver still
     // had them imported, which faulted the device (hos_mem.c FreeMemoryPages)
     for (const auto& nh : evicted_pools)
-        if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
+        if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi && seen(nh.mapped().lo, nh.mapped().hi)) return true;
     for (const auto& pending : dead_imports)
-        if (pending.lo < hi && lo < pending.lo + pending.bytes) return 1;
-
+        if (pending.lo < hi && lo < pending.lo + pending.bytes && seen(pending.lo, pending.lo + pending.bytes)) return true;
     // The worker imports outside pools_mu. It moves a range from inflight to ready under bg_mu;
     // bg_drain moves it from ready to the active map while holding pools_mu.
-    std::lock_guard bg_lock(bg_mu);
     for (const auto& [start, end] : bg_inflight)
-        if (start < hi && lo < end) return 1;
+        if (start < hi && lo < end && seen(start, end)) return true;
     for (const auto& [start, p] : bg_ready)
-        if (start < hi && lo < p.hi) return 1;
-    return 0;
+        if (start < hi && lo < p.hi && seen(start, p.hi)) return true;
+    return false;
+}
+
+int memory_guest_imported(uint64_t lo, uint64_t hi) {
+    if (hi <= lo) return 0;
+    std::lock_guard lk(pools_mu);
+    std::lock_guard bg_lock(bg_mu);
+    return import_spans_locked(lo, hi, [](uint64_t, uint64_t) { return true; }) ? 1 : 0;
+}
+
+/// (longshot, PS5) [lo, hi) less every import the GPU may still use (import_spans_locked) and every pool the game still has
+/// registered (guest_pools: its mirror and its captures read the game's memory there), each run left handed to
+/// free_run(ctx, run_lo, run_hi) while pools_mu and bg_mu are still held: no import of those pages can start, on demand
+/// (pool_of under pools_mu) or in the background (bg_inflight under bg_mu), until free_run returned, so what it does to
+/// them (host/oot_heap_give_back.c: count them, or give them back to the console) the GPU cannot see. A stale pool table only
+/// leaves more out. Runs and spans are cut at 64 KiB, the host's commit unit; lo and hi are units already. The bytes left out
+uint64_t memory_guest_discard(uint64_t lo, uint64_t hi, void (*free_run)(void* ctx, uint64_t run_lo, uint64_t run_hi), void* ctx) {
+    constexpr uint64_t unit = 0x10000;
+    if (hi <= lo || (lo | hi) & (unit - 1)) return 0;
+    std::lock_guard lk(pools_mu);
+    std::lock_guard bg_lock(bg_mu);
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+    auto keep = [&](uint64_t a, uint64_t b) {   // (whole units: a span's partly covered unit is left out whole)
+        spans.emplace_back(std::max(a, lo) & ~(unit - 1), std::min((std::min(b, hi) + unit - 1) & ~(unit - 1), hi));
+        return false;
+    };
+    import_spans_locked(lo, hi, keep);
+    for (const GuestPool& p : guest_pools)
+        if (p.lo < hi && lo < p.hi) keep(p.lo, p.hi);
+    std::sort(spans.begin(), spans.end());
+    uint64_t at = lo, kept = 0;
+    for (const auto& [a, b] : spans) {   // (sorted by start; a span may lie inside or across the one before)
+        if (b <= at) continue;
+        if (a > at && free_run) free_run(ctx, at, a);
+        kept += b - std::max(a, at);
+        at = b;
+    }
+    if (at < hi && free_run) free_run(ctx, at, hi);
+    return kept;
 }
 
 bool mirror_make(Pool& pool);   // (below)
@@ -4895,7 +4948,11 @@ bool mirror_make(Pool& pool) {
         const uint64_t n = p->hi - p->lo;
         // (longshot: RX_VK_MIRROR_TIGHT=1, none while VRAM is 90% full. Off: 8 GB cards sit there all the time, and without their mirrors
         // the GPU read game memory over PCIe)
+#ifdef __PROSPERO__
+        static const bool tight_rule = getenv("RX_VK_MIRROR_TIGHT") ? env_on("RX_VK_MIRROR_TIGHT") : true;
+#else
         static const bool tight_rule = env_on("RX_VK_MIRROR_TIGHT");
+#endif
         uint64_t used = 0, allowed = 0;
         const bool tight = tight_rule && vram_usage(&used, &allowed) && allowed && used > allowed / 100 * 90;
         // (longshot, RX_VK_MIRROR_SPARSE) memory only for the blocks a game pool is in: what it takes is theirs

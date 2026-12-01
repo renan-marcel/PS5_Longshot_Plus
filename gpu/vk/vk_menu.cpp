@@ -17,6 +17,7 @@
 // started with, and the Graphics tab's help lists them. Closing the menu then asks whether to restart now (menu_restart.h):
 // Later keeps the saved settings for the next start and is not asked again until they change; Restart now saves and
 // closes the window as the player would, and the game starts again (WM_APP + 9: host/hos_relaunch.c).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -26,6 +27,7 @@
 #include <cstring>
 #include <iterator>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -36,6 +38,7 @@
 #include "vk_menu.h"
 #include "intel_compiles.h"
 #include "vk_menu_hit.h"
+#include "amiibo_catalogue.h"   // (the Amiibo tab: the figures, their pictures)
 #include "vk_fps.h"    // (the FPS counter's levels and numbers)
 #include "vk_draw.h"   // (pipeline_cache_save: Restart now keeps what was built)
 #include "vk_texture.h"   // (the FPS counter's Dev level: texture_count, texture_bytes, texture_stats)
@@ -47,8 +50,10 @@
 #include "vk_framegen.h"   // (Frame generation by: who makes the frames now, framegen_maker)
 #include "fg_by.h"         // (PS5: the row's two more values)
 #include "vk_bug_report.h"   // (the Gameplay tab's Bug report: what it writes, and how)
+#include "gpu_skip.h"   // (the Debug tab's GPU freeze shader and Skipped shaders rows)
 #include "../../host/hos_wide_size.h"   // (the widescreen picture's size, as host/hos_main.c works it out)
 #include "../../host/audio_output_devices.h"
+#include "../../host/mods.h"   // (HosModInfo: the Mods tab's rows)
 #include "vk_fsr3.h"      // (the Upscaler row: whether AMD FSR 3.1 runs on this GPU)
 #include "vk_fsr3fi.h"    // (the Frame generation row: whether FSR 3.1 makes the frame)
 #include "vk_fsr4.h"
@@ -98,8 +103,10 @@ enum MenuTab {
     TAB_AUDIO = 1,
     TAB_GAMEPLAY = 2,
     TAB_CONTROLS = 3,
-    TAB_DEBUG = 4,   // (the OoT debug tools of #785, a tab of their own)
-    TAB_COUNT = 5,
+    TAB_AMIIBO = 4,  // (longshot: the virtual amiibo reader, host/amiibo_core.c)
+    TAB_DEBUG = 5,   // (the OoT debug tools of #785, a tab of their own)
+    TAB_MODS = 6,
+    TAB_COUNT = 7,
     TAB_MOTION = TAB_COUNT,   // (longshot: not a tab of the strip, the Motion page that the Controls tab's Motion row
                               // opens: one past the strip's tabs, so a tab added before TAB_COUNT moves it along)
     TAB_FPS_DEV = TAB_MOTION + 1,   // (longshot: not a tab either, the FPS counter's Dev lines page, from the Gameplay tab)
@@ -831,6 +838,9 @@ const char* hn_ultrawide(int v, int variant) {
     return r > game * 1.01 ? t[2] : r < game * 0.99 ? t[3] : t[1];
 }
 /// Anisotropic filtering: the game's own, or 2x to 16x (vk_draw.cpp aniso_override)
+// (longshot, PS5) the Texture size and Memory margin rows (vk_texture.cpp, vk_vma.cpp)
+const char* tx_ps5_textures(int v) { return v == 1 ? "512 (safest)" : v == 2 ? "1024 (sharpest)" : "Auto (by free memory)"; }
+const char* tx_ps5_memory(int v) { return v == 1 ? "Safe" : v == 2 ? "Performance" : "Standard"; }
 const char* tx_anisotropy(int v) {
     static const char* t[] = {"Game's", "2x", "4x", "8x", "16x"};
     return (unsigned)v < 5 ? t[v] : t[4];
@@ -995,6 +1005,42 @@ const char* hn_mic(int v, int variant) {
     const bool missing = variant < 0 ? mic_missing && v == 2 + mic_listed : variant == 1;
     if (variant > 1) return nullptr;
     return missing ? "Not plugged in: Default stands in until it is back." : "This microphone, by its name. A change applies at once.";
+}
+bool mic_preview_on = false;
+void mic_preview_sync(bool want) {
+    if (!host || !host->mic_preview || want == mic_preview_on) return;
+    mic_preview_on = want;
+    host->mic_preview(want ? 1 : 0);
+}
+void mic_level_query(float& level, int& state) {
+    level = 0.0f;
+    state = opts.mic <= 0 ? 0 : 2;
+    if (host && host->mic_level) host->mic_level(&level, &state);
+    if (opts.mic <= 0) level = 0.0f, state = 0;
+}
+const char* mic_source_label() {
+    if (opts.mic <= 0) return "Off";
+    if (opts.mic >= 2 && !(mic_missing && opts.mic == 2 + mic_listed) && can_mic()) {
+        const char* n = host->mic_name(opts.mic - 2);
+        if (n && strstr(n, "DualSense")) return "DualSense microphone";
+        if (n && strcmp(n, "PS5 Input") == 0) return "PS5 Input";
+        if (n && *n) return n;
+    }
+    if (can_mic() && host->mic_count() == 1) {
+        const char* n = host->mic_name(0);
+        if (n && strstr(n, "DualSense")) return "DualSense microphone";
+        if (n && strcmp(n, "PS5 Input") == 0) return "PS5 Input";
+    }
+    return "Default";
+}
+const char* hn_mic_level(int, int variant) {
+    if (variant > 2) return nullptr;
+    float level = 0.0f;
+    int state = 0;
+    mic_level_query(level, state);
+    if (variant == 0 || (variant < 0 && state == 0)) return "Off";
+    if (variant == 1 || (variant < 0 && state == 2)) return "Muted or unavailable";
+    return mic_source_label();
 }
 const char* tx_rumble(int v) { return v ? tx_percent(v) : "Off"; }
 // (longshot) Menu size: how large the overlays are drawn (vk_ui.h unit), Medium unless the player chooses Small or Large. It
@@ -1489,6 +1535,40 @@ void text_set(TextField& f, const char* t) {
     f.len = f.caret = (int)strlen(f.text);
 }
 
+// ---- (longshot) the Amiibo tab's catalogue: <game folder>/amiibo, amiibo.idx and figures.pak (amiibo_catalogue.h), read once ----
+// (the Series row: 0 All, then each series, The Legend of Zelda first and the rest by name; the Figure row: a place in the
+// shown series' list, amiibo_shown, -1 none. amiibo_tick below tells the host what the rows say)
+std::vector<amiibo::Figure> amiibo_figs;
+std::vector<std::string> amiibo_series_names;   // (the Series row's 1.., amiibo_series_names[v - 1])
+bool amiibo_read = false;
+void amiibo_load() {
+    if (amiibo_read) return;
+    amiibo_read = true;
+    amiibo::load(game_folder_path() + "amiibo", amiibo_figs);   // (game_folder_path ends with its separator)
+    for (const amiibo::Figure& f : amiibo_figs)
+        if (!f.series.empty() && std::find(amiibo_series_names.begin(), amiibo_series_names.end(), f.series) == amiibo_series_names.end())
+            amiibo_series_names.push_back(f.series);
+    std::sort(amiibo_series_names.begin(), amiibo_series_names.end(), [](const std::string& a, const std::string& b) {
+        const bool za = a == "The Legend of Zelda", zb = b == "The Legend of Zelda";
+        return za != zb ? za : a < b;
+    });
+}
+/// The catalogue's places of the figures the Series row shows, in file order (series 0: all of them)
+std::vector<int> amiibo_shown(int series) {
+    std::vector<int> v;
+    const std::string* want = series >= 1 && series <= (int)amiibo_series_names.size() ? &amiibo_series_names[series - 1] : nullptr;
+    for (int i = 0; i < (int)amiibo_figs.size(); i++)
+        if (!want || amiibo_figs[i].series == *want) v.push_back(i);
+    return v;
+}
+const char* tx_amiibo_series(int v) {
+    return v >= 1 && v <= (int)amiibo_series_names.size() ? amiibo_series_names[v - 1].c_str() : "All";
+}
+const char* tx_amiibo_figure(int v) {
+    const std::vector<int> shown = amiibo_shown(opts.amiibo_series);
+    return v >= 0 && v < (int)shown.size() ? amiibo_figs[shown[v]].name.c_str() : "None";
+}
+
 const char* const kFpsDevLineHelp = "Whether the FPS counter's Dev level shows this line.";   // (the details page's rows)
 Row rows[] = {
     // Graphics, in sections: a heading row is a section's title (draw_options draws it, the selection steps over it). The
@@ -1587,6 +1667,15 @@ Row rows[] = {
      hn_shadow_res},
     // (the rows to change when something is wrong, or on a card short of memory: last)
     {TAB_GRAPHICS, "GPU and memory", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
+    // (longshot, PS5 only: row_shown) the console's one memory, between the game, the renderer and its textures
+    {TAB_GRAPHICS, "Texture size", &opts.ps5_textures, 0, 2, 1, tx_ps5_textures,
+     "How wide the game's largest textures are kept. Auto: 1024 while the console has memory to spare, 512 when it does not. "
+     "512: always, the safest in crowded places such as Castle Town. 1024: always, the sharpest; on a PS5 or PS5 Slim it may "
+     "close the game where memory runs short, so a PS5 or PS5 Slim stays at 512. For textures made from now on.", nullptr, false, true},
+    {TAB_GRAPHICS, "Memory margin", &opts.ps5_memory, 0, 2, 1, tx_ps5_memory,
+     "How the console's memory is shared. Standard: as measured for this console. Safe: more kept for the game (400 MB), "
+     "for a game that closes for want of memory; textures give way sooner. Performance: more for the textures and the "
+     "renderer (150-256 MB), PS5 Pro only (a PS5 or PS5 Slim keeps Standard's). Applies at once.", nullptr, false, true},
     {TAB_GRAPHICS, "GPU device", &opts.gpu_device, 0, 8, 1, tx_gpu,
      "Which graphics card the game runs on. Applies after a restart.", hn_gpu, true, true},
     // (longshot, threaded_rendering.h: the render thread and the recorder thread together, one row. Auto, On, Off as V-Sync's,
@@ -1610,12 +1699,18 @@ Row rows[] = {
     {TAB_AUDIO, "Microphone", &opts.mic, 0, 2 + kMaxMics, 1, tx_mic,
      "What the ocarina hears when the game's microphone option is on (playing an instrument, or humming).", hn_mic, false,
      true},
+    {TAB_AUDIO, "Microphone level", nullptr, 0, 0, 0, nullptr,
+     "Live input level from the selected microphone. On PS5, choose the controller microphone in Control Center > Mic.",
+     hn_mic_level, false, true},
 
     // Gameplay
     {TAB_GAMEPLAY, "FPS counter", &opts.show_fps, 0, fps_stats::kLevels - 1, 1, tx_fps_level,
      "Frames per second in the top right corner, and as much more as you choose.", hn_fps, false, true},
+    {TAB_GAMEPLAY, "Memory Graphy", &opts.show_memory_graph, 0, 1, 1, tx_onoff,
+     "Shows the game's used and free memory under the FPS counter, with the last minute's minimum and maximum used memory.", nullptr,
+     false, true},
     {TAB_GAMEPLAY, "FPS counter position", &opts.fps_corner, 0, 3, 1, tx_fps_corner,
-     "The corner the FPS counter shows in. While this menu is open it shows at the top right.", nullptr, false, true},
+     "The corner the FPS counter and Memory Graphy show in. While this menu is open they show at the top right.", nullptr, false, true},
     {TAB_GAMEPLAY, "FPS counter size", &opts.fps_size, 0, 3, 1, tx_fps_size,
      "How large the FPS counter is drawn. Auto grows with the window, as the menu does; Small, Medium and Large keep one size "
      "whatever the window, the size Auto has in a 720p, 1080p and 1440p window.", nullptr, false, true},
@@ -1739,6 +1834,27 @@ Row rows[] = {
      "Which key switches between the full menu and the compact bar (or opens directly to the compact bar when held "
      "with the menu shortcut).",
      nullptr, false, true},
+    // (longshot) Amiibo: the host's virtual amiibo reader (host/amiibo_core.c) and the figures the builder downloads
+    // (amiibo_catalogue.h). amiibo_tick tells the host what the rows say; the figure card beside them: amiibo_card
+    {TAB_AMIIBO, "Amiibo emulation", &opts.amiibo_on, 0, 1, 1, tx_onoff,
+     "The game finds an amiibo reader and reads the figure chosen below. Off: the game finds no reader, as on a Switch "
+     "without one.", nullptr, false, true},
+    {TAB_AMIIBO, "Series", &opts.amiibo_series, 0, 0, 1, tx_amiibo_series,
+     "Which series the Figure row lists: All, or one series. The Legend of Zelda comes first.", nullptr, false, true},
+    {TAB_AMIIBO, "Figure", &opts.amiibo_figure, -1, -1, 1, tx_amiibo_figure,
+     "The figure the game reads when it asks for an amiibo. Left and Right choose; its picture is beside the list.",
+     nullptr, false, true},
+    {TAB_AMIIBO, "Surprise me", nullptr, 0, 0, 0, nullptr,
+     "Picks a figure of the series at random."},
+    {TAB_AMIIBO, "Random tag ID", &opts.amiibo_random, 0, 1, 1, tx_onoff,
+     "Each read is a new figure with a tag ID of its own, so the game lets the same figure be used again. Off: the figure "
+     "keeps one ID.", nullptr, false, true},
+    {TAB_AMIIBO, "Touch when the game asks", &opts.amiibo_auto, 0, 1, 1, tx_onoff,
+     "The figure is put on the reader as soon as the game looks for one, and taken off when the game stops looking.",
+     nullptr, false, true},
+    {TAB_AMIIBO, "Touch / Remove", nullptr, 0, 0, 0, nullptr,
+     "Puts the figure on the reader, or takes it off: for a game that asks you to remove the figure, or with Touch when the "
+     "game asks off."},
     // Debug: the tools' switch, the tools themselves below it while they are on (cheat: menu_tick does what they do), then the
     // developer's rows
     {TAB_DEBUG, "Debug tools", &opts.debug_tools, 0, 1, 1, tx_onoff,
@@ -1805,6 +1921,19 @@ Row rows[] = {
      "For integrated graphics with 4 CPU threads or fewer (an i3 laptop's UHD Graphics): Render resolution 33% with the game's own "
      "upscaler, the plain window scale without sharpening, the handheld profile, smaller textures, Intel's shaders "
      "one at a time and quick compute builds. The handheld profile applies after a restart."},
+    // (longshot) the shader the GPU last stopped on and those left out: gpu_skip.h, freeze_suspect
+    {TAB_DEBUG, "GPU freeze shader", nullptr, 0, 0, 0, nullptr,
+     "On the PS5: the shader the GPU was running when an earlier run stopped presenting (logs/crash_trace.txt). Skip leaves "
+     "it out from now on, so the game goes on past the place it froze; what that shader draws or computes is then missing "
+     "there. Its values are written to the crash trace for a fix."},
+    {TAB_DEBUG, "Skipped shaders", nullptr, 0, 0, 0, nullptr,
+     "The shaders left out: yours from GPU freeze shader, kept in longshot_options.ini, and those the builder knows to hang "
+     "the GPU (longshot_env.txt, marked build). Enter draws them all again; the builder's are left out again at the next start."},
+    // (longshot) the shader probe, for those working on the game (vk_draw.cpp probe_wanted): off by default
+    {TAB_DEBUG, "Shader probe", &opts.shader_probe, 0, 1, 1, tx_onoff,
+     "For those working on the game: what the shader the GPU last froze on (and those RX_VK_PROBE_PROG names) is given, "
+     "its grid and constant buffers, written to logs/crash_trace.txt as [PS5-PROBE] lines, and its last before a freeze. "
+     "Off, nothing is watched or written. Changes at once.", nullptr, false, true},
     // (longshot) the Gameplay tab's Bug report (vk_bug_report.h): A or Enter writes the report's folder; the help says what is in it
     {TAB_GAMEPLAY, "Bug report", nullptr, 0, 0, 0, nullptr,
      "Saves what an issue needs in a new folder, bug-reports in the game folder: report.txt with the issue form's answers (this "
@@ -2015,6 +2144,7 @@ void outputs_sync() {
 }
 
 int cur_tab = TAB_GRAPHICS;
+char mods_error[256];
 int tab_selected[TAB_FPS_DEV + 1] = {};   // (and the pages' a row opens: Motion, the FPS counter's details)
 bool is_motion_row(const Row& r) { return r.tab == TAB_CONTROLS && !r.value && !strcmp(r.name, "Motion"); }
 bool is_fps_dev_row(const Row& r) { return r.tab == TAB_GAMEPLAY && !r.value && !strcmp(r.name, "FPS counter details"); }
@@ -2099,7 +2229,12 @@ bool row_shown(int i) {
            (v != &opts.dlss || ur::upscaler_shown(upscalers_available())) &&
            (v != &opts.dlss_model || ur::model_shown(dlss_why() == DLSS_OK)) &&
            ((v != &opts.hdr_white && v != &opts.hdr_peak && v != &opts.hdr_contrast) || opts.hdr != 0) &&
-           (v != &opts.hdr_tonemap || opts.hdr == 2);
+           (v != &opts.hdr_tonemap || opts.hdr == 2) &&
+#ifdef __PROSPERO__
+           true;
+#else
+           v != &opts.ps5_textures && v != &opts.ps5_memory;   // (the PS5's memory rows: the console's only)
+#endif
 }
 int tab_row_count(int t) {
     int c = 0;
@@ -2341,6 +2476,8 @@ void save() {
             // (and the VRAM budget row's, removed: one rule by the card, texture_budget.h and mirror_budget.h)
             mine |= key == "vram_budget";
             mine |= key == "gpu_device_id";   // (the GPU device row's card: written below)
+            mine |= key == "gpu_skip";        // (the Debug tab's skipped shaders: written below)
+            mine |= key == "amiibo_figure_id";   // (the Amiibo tab's figure, by its ID: written below)
             for (const Row& r : rows)
                 if (!mine && r.value && key == ini_key(r)) mine = true;
             if (!mine) others += line, others += others.back() == '\n' ? "" : "\n";
@@ -2358,7 +2495,8 @@ void save() {
                 // ultrawide= is kept, unless the row was changed in the menu)
                 const int v = saved_value(r.value);
                 fprintf(f, "%s=%d\n", ini_key(r), env_holds(&opts.output_res) && v == aspect_started ? ultrawide_read : aspect_follows_host(v) ? 1 : 0);
-            } else if (r.value && r.value != &opts.game_lang && r.value != &output_pick) { // The device is saved by ID below.
+            } else if (r.value && r.value != &opts.game_lang && r.value != &output_pick && r.value != &opts.amiibo_figure) {
+                // (the device and the amiibo figure are saved by their IDs below: a place in a list moves when the list does)
                 fprintf(f, "%s=%d\n", ini_key(r), saved_value(r.value));
             }
         }
@@ -2374,6 +2512,8 @@ void save() {
         const std::string card = opts.gpu_device > 0 ? gpu_choice::card_id(gpu_device_cards, opts.gpu_device - 1)
                                  : opts.gpu_device == 0 && gpu_card_missing ? gpu_saved_card : std::string();
         if (!card.empty()) fprintf(f, "gpu_device_id=%s\n", card.c_str());
+        if (gpu_skip::count.load(std::memory_order_acquire)) fprintf(f, "gpu_skip=%s\n", gpu_skip::to_text().c_str());
+        if (opts.amiibo_id[0]) fprintf(f, "amiibo_figure_id=%s\n", opts.amiibo_id);   // (the Figure row's figure: amiibo_tick)
         if (auto_for) fprintf(f, "auto_for=%016llx\n", (unsigned long long)auto_for);   // (the hardware Auto (this PC) chose for)
         if (auto_tuned) fprintf(f, "auto_tuned=%016llx\n", (unsigned long long)auto_tuned);   // (and measured in play for)
         // (the tuning's steps so far and whether one went down: the no-seesaw rule and the two steps hold across restarts)
@@ -2509,6 +2649,59 @@ void share_finish() {
     menu_refresh = true;
 }
 bool is_share_row(const Row& r) { return !r.value && r.tab == TAB_DEBUG && !strcmp(r.name, "Save my pipeline list"); }
+bool is_freeze_row(const Row& r) { return !r.value && r.tab == TAB_DEBUG && !strcmp(r.name, "GPU freeze shader"); }
+bool is_skipped_row(const Row& r) { return !r.value && r.tab == TAB_DEBUG && !strcmp(r.name, "Skipped shaders"); }
+#ifdef __PROSPERO__
+extern "C" const char* hos_ps5_trace_path(void);   // (host/ps5/win32_ps5.c: logs/crash_trace.txt)
+#endif
+/// (longshot) The program the GPU last stopped on in an earlier run, read once (the PS5's watchdog: gpu_skip.h last_freeze);
+/// none elsewhere
+const gpu_skip::Freeze& freeze_suspect() {
+    static const gpu_skip::Freeze f = [] {
+        gpu_skip::Freeze out;
+#ifdef __PROSPERO__
+        if (FILE* t = fopen(hos_ps5_trace_path(), "rb")) {
+            std::string text;
+            char buf[4096];
+            for (size_t n; (n = fread(buf, 1, sizeof buf, t)) > 0 && text.size() < (4u << 20);) text.append(buf, n);
+            fclose(t);
+            out = gpu_skip::last_freeze(text);
+        }
+#endif
+        return out;
+    }();
+    return f;
+}
+/// (the GPU freeze shader row's cell: None, Skip, Skipped)
+const char* freeze_cell() {
+    const gpu_skip::Freeze& f = freeze_suspect();
+    return !f.found ? "None" : gpu_skip::contains(f.key) ? "Skipped" : "Skip";
+}
+/// (the Skipped shaders row's cell: None, or how many with what Enter does)
+std::string skipped_cell() {
+    const int n = gpu_skip::total();   // (the player's and the builder's)
+    return n ? "Restore " + std::to_string(n) : std::string("None");
+}
+/// (the line under the help for those two rows, while one is selected)
+const char* freeze_hint(const Row& r) {
+    static std::string said;
+    const gpu_skip::Freeze& f = freeze_suspect();
+    char key[20];
+    snprintf(key, sizeof key, "%016llx", (unsigned long long)f.key);
+    if (is_freeze_row(r)) {
+        if (!f.found) return "No earlier run stopped on a shader (logs/crash_trace.txt has no GPU freeze).";
+        said = std::string("An earlier run stopped at frame ") + std::to_string(f.present) + " on " +
+               (f.compute ? "compute" : "graphics") + " shader " + key +
+               (gpu_skip::from_build_has(f.key) ? ": left out by the build (known to hang the GPU)."
+                : gpu_skip::contains(f.key) ? ": left out." : ". Skip leaves it out from now on.");
+        return said.c_str();
+    }
+    if (is_skipped_row(r) && gpu_skip::total()) {
+        said = "Left out: " + gpu_skip::describe() + ".";
+        return said.c_str();
+    }
+    return nullptr;
+}
 // (longshot) Set up for a weak laptop (the Debug tab, integrated graphics: row_shown): Minimum's rows and mip trimming, then
 // lighter still. An i3-1115G4's UHD Graphics (2 cores, 4 threads, 16 GB shared) ran Kokiri Forest and the Deku Tree at 3-6 fps
 // with 120-200 ms of GPU time a frame on the game's own dynamic resolution, docked at 2048 x 1152
@@ -2967,6 +3160,113 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
         restart_state.note(now);
     }
     if (keep) save();
+}
+
+// ---- (longshot) the Amiibo tab: what its rows say, told to the host's virtual reader (MkwVkHost.amiibo_*, host/amiibo_core.c) ----
+// amiibo_tick (menu_tick, each frame, and menu_init once the file is read) sends what changed since it last sent: the three
+// switches to amiibo_config, the figure to amiibo_select. So a change from the arrows, the mouse, Surprise me or the control
+// bridge alike reaches the host, and the host knows the figure even when the tab is never opened. (The core runs its hooks
+// after letting its lock go: calling it from the menu's thread is safe.) A host from before has none of the four: nothing sent
+int amiibo_sent_config[3] = {-1, -1, -1};
+std::string amiibo_sent_id = "-";   // (the figure amiibo_select was last given, its id_hex, "" none; "-": nothing sent yet)
+int amiibo_rows_series = -1;        // (the series the Figure row's range is for)
+int amiibo_fig_at = -1;             // (the catalogue's place of the figure opts.amiibo_id was last set from, -1 none)
+bool amiibo_was_open = false;       // (the menu open at the last amiibo_tick)
+std::string amiibo_open_id;         // (the figure sent when the menu last opened, its id_hex)
+int amiibo_state();
+/// The catalogue's place of the figure the Figure row is on, -1 none
+int amiibo_at_now() {
+    const std::vector<int> shown = amiibo_shown(opts.amiibo_series);
+    return opts.amiibo_figure >= 0 && opts.amiibo_figure < (int)shown.size() ? shown[opts.amiibo_figure] : -1;
+}
+/// The Series and Figure rows' ranges: the catalogue's series, the shown series' figures (none: -1 only)
+void amiibo_rows_sync() {
+    const int n = (int)amiibo_shown(opts.amiibo_series).size();
+    for (Row& r : rows) {
+        if (r.value == &opts.amiibo_series) r.lo = 0, r.hi = (int)amiibo_series_names.size();
+        if (r.value == &opts.amiibo_figure) r.lo = n ? 0 : -1, r.hi = n - 1;
+    }
+    if (opts.amiibo_figure >= n) opts.amiibo_figure = n - 1;   // (-1, none, stays)
+    amiibo_rows_series = opts.amiibo_series;
+}
+/// (menu_init, after the file) The saved figure (amiibo_figure_id=, by its ID: mkwvk::amiibo::find) found in the catalogue:
+/// the Figure row on it, in the saved series when it is one of that series' figures, else under All. Not in the catalogue:
+/// none, and the ID kept for a catalogue that has it
+void amiibo_restore() {
+    amiibo_load();
+    opts.amiibo_series = std::clamp(opts.amiibo_series, 0, (int)amiibo_series_names.size());
+    opts.amiibo_figure = -1;
+    const int at = opts.amiibo_id[0] ? amiibo::find(amiibo_figs, opts.amiibo_id) : -1;
+    for (int pass = 0; at >= 0 && pass < 2 && opts.amiibo_figure < 0; pass++) {
+        if (pass) opts.amiibo_series = 0;
+        const std::vector<int> shown = amiibo_shown(opts.amiibo_series);
+        const auto it = std::find(shown.begin(), shown.end(), at);
+        if (it != shown.end()) opts.amiibo_figure = (int)(it - shown.begin());
+    }
+    amiibo_fig_at = opts.amiibo_figure >= 0 ? at : -1;
+    amiibo_rows_sync();
+}
+void amiibo_tick() {
+    if (opts.amiibo_series != amiibo_rows_series) {   // (another series: the Figure row on its first figure)
+        amiibo_rows_sync();
+        opts.amiibo_figure = amiibo_shown(opts.amiibo_series).empty() ? -1 : 0;
+    }
+    const int config[3] = {opts.amiibo_on, opts.amiibo_random, opts.amiibo_auto};
+    if (host && host->amiibo_config && memcmp(config, amiibo_sent_config, sizeof config)) {
+        host->amiibo_config(config[0], config[1], config[2]);
+        memcpy(amiibo_sent_config, config, sizeof config);
+    }
+    const int at = amiibo_at_now();
+    if (at != amiibo_fig_at) {   // (the player chose another figure: saved by its ID)
+        amiibo_fig_at = at;
+        snprintf(opts.amiibo_id, sizeof opts.amiibo_id, "%s", at >= 0 ? amiibo::id_hex(amiibo_figs[at].id).c_str() : "");
+        save();
+    }
+    const std::string id = at >= 0 ? amiibo::id_hex(amiibo_figs[at].id) : std::string();
+    if (host && host->amiibo_select && id != amiibo_sent_id) {
+        host->amiibo_select(at >= 0 ? amiibo_figs[at].id : nullptr, at >= 0 ? amiibo_figs[at].name.c_str() : nullptr);
+        amiibo_sent_id = id;
+    }
+    // (Touch when the game asks touches only when the game starts looking: a figure picked while it already looks would wait
+    // for the next search. So when the menu closes, the game still looking and the figure another than the one the menu
+    // opened on, it is touched then: once, not at each step of the Figure row on the way)
+    const bool open = open_now.load(std::memory_order_relaxed);
+    if (open && !amiibo_was_open) amiibo_open_id = amiibo_sent_id;
+    if (!open && amiibo_was_open && opts.amiibo_on && opts.amiibo_auto && !id.empty() && id != amiibo_open_id &&
+        host && host->amiibo_touch && amiibo_state() == 1)
+        host->amiibo_touch(1);
+    amiibo_was_open = open;
+}
+/// Surprise me: a figure of the shown series at random (another than the one shown, when it has more than one)
+void amiibo_surprise() {
+    const int n = (int)amiibo_shown(opts.amiibo_series).size();
+    if (n <= 0) return;
+    static std::mt19937 rng((uint32_t)std::chrono::steady_clock::now().time_since_epoch().count());
+    const bool other = n > 1 && opts.amiibo_figure >= 0 && opts.amiibo_figure < n;
+    int v = std::uniform_int_distribution<int>(0, other ? n - 2 : n - 1)(rng);
+    if (other && v >= opts.amiibo_figure) v++;
+    opts.amiibo_figure = v;
+    amiibo_tick();
+}
+/// The reader's state (host/amiibo_core.h AMIIBO_STATE_*): -1 before the game's Initialize (or an older host), 0 Initialized,
+/// 1 looking for a tag, 2 a tag on it, 3 removed, 4 mounted (read), 5 unavailable, 6 finalized
+int amiibo_state() { return host && host->amiibo_status ? host->amiibo_status() : -1; }
+bool amiibo_on_reader(int st) { return st == 2 || st == 4; }
+bool is_amiibo_action(const Row& r) { return !r.value && r.tab == TAB_AMIIBO; }
+/// The value cell of Surprise me and Touch / Remove, and their prompt
+const char* amiibo_action_text(const Row& r) {
+    if (!strcmp(r.name, "Surprise me")) return "Pick";
+    return amiibo_on_reader(amiibo_state()) ? "Remove" : "Touch";
+}
+/// Enter or A on Surprise me or Touch / Remove (menu_tick's confirm presses): done, true; any other row, false
+bool amiibo_press(const Row& r) {
+    if (!is_amiibo_action(r)) return false;
+    if (!strcmp(r.name, "Surprise me")) amiibo_surprise();
+    else if (host && host->amiibo_touch) {
+        const int st = amiibo_state();
+        host->amiibo_touch(st != 2 && st != 4);   // (on the reader or read: take it off; else put it on)
+    }
+    return true;
 }
 
 // ---- (longshot) the rows that are text fields (text_edit): their fields, what Enter on each sets, the one being edited ----
@@ -3570,6 +3870,8 @@ void draw_debug_rows(ui::Ctx& c, float cx0, float cx1, float top, float bottom, 
         if (r.cheat == 0 || r.cheat == 1 || r.cheat == 7 || r.value) return halves_w + pad;
         if (is_share_row(r)) return ui::size_of(c.f.strong, px, "Not saved").x + (tight ? 56 : 60) * s;   // (Save, Saved, Not saved)
         if (is_laptop_row(r)) return ui::size_of(c.f.strong, px, "Applied").x + (tight ? 56 : 60) * s;   // (Apply, Applied)
+        if (is_freeze_row(r)) return ui::size_of(c.f.strong, px, "Skipped").x + (tight ? 56 : 60) * s;   // (None, Skip, Skipped)
+        if (is_skipped_row(r)) return ui::size_of(c.f.strong, px, "Restore 32").x + (tight ? 56 : 60) * s;
         const std::string v = r.cheat == 11 ? "1.25x" : cheat_value(r.cheat);   // (Movement speed: its widest, the cell kept still)
         const char* const says = cheat_button_text(r.cheat);
         return ui::size_of(c.f.strong, px, v.empty() ? says : v.c_str()).x + (cheat_chooses(r.cheat) ? 68 : tight ? 56 : 60) * s;   // (choice_cell keeps 48 for arrows either way)
@@ -3645,6 +3947,10 @@ void draw_debug_rows(ui::Ctx& c, float cx0, float cx1, float top, float bottom, 
             choice_cell(c, va, vb, share_value.empty() ? "Save" : share_value, selected, false, false);
         } else if (is_laptop_row(r)) {
             choice_cell(c, va, vb, laptop_applied ? "Applied" : "Apply", selected, false, false);
+        } else if (is_freeze_row(r)) {
+            choice_cell(c, va, vb, freeze_cell(), selected, false, false);
+        } else if (is_skipped_row(r)) {
+            choice_cell(c, va, vb, skipped_cell(), selected, false, false);
         } else if (r.cheat == 0 || r.cheat == 1 || r.cheat == 7) {
             halves_cell(c, va, vb, "Off", "On", cheat_value(r.cheat) == "On", selected, false);
         } else if (age_shown(r.cheat)) {   // (Link's age now: the other half switches)
@@ -3763,9 +4069,48 @@ const char* bug_report_hint() {
     return text.c_str();
 }
 
-const char* const tab_titles[TAB_COUNT] = {"Graphics", "Audio", "Gameplay", "Controls", "Debug"};
+const char* const tab_titles[TAB_COUNT] = {"Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Debug", "Mods"};
 inline const char* tab_title(int t) { return t >= 0 && t < TAB_COUNT ? tab_titles[t] : "Settings"; }
 inline bool cheat_is_toggle(int c) { return c == 0 || c == 1 || c == 7; }
+inline bool is_mic_level_row(const Row& r) { return r.tab == TAB_AUDIO && !r.value && !r.heading && strcmp(r.name, "Microphone level") == 0; }
+
+void mic_level_cell(ui::Ctx& c, ImVec2 va, ImVec2 vb, bool selected) {
+    const float s = c.s, rh = vb.y - va.y;
+    c.d->AddRectFilled(va, vb, ui::kCellDark);
+    c.d->AddRect(va, vb, ui::kEdge, 0, std::max(1.0f, s));
+    float level = 0.0f;
+    int state = 0;
+    mic_level_query(level, state);
+    constexpr int kSegs = 14;
+    const float pad_x = 12 * s;
+    const float bar_w = std::min(154 * s, (vb.x - va.x) * 0.48f);
+    const float bx1 = vb.x - pad_x;
+    const float bx0 = bx1 - bar_w;
+    const float gap = 3 * s;
+    const float seg_w = (bar_w - gap * (kSegs - 1)) / (float)kSegs;
+    const float bh = std::max(10 * s, rh * 0.44f);
+    const float by0 = va.y + (rh - bh) * 0.5f;
+    const float by1 = by0 + bh;
+    const int lit = state == 1 ? std::clamp((int)std::lround(level * kSegs), 0, kSegs) : 0;
+    const ImU32 off_col = ui::alpha(ui::kEdge, 0.38f);
+    for (int i = 0; i < kSegs; i++) {
+        const float sx0 = bx0 + i * (seg_w + gap);
+        const float sx1 = sx0 + seg_w;
+        ImU32 col = off_col;
+        if (i < lit) {
+            if (i >= 11) col = ui::rgba(235, 92, 68, 255);
+            else if (i >= 8) col = ui::kGoldHi;
+            else col = ui::rgba(92, 206, 132, 255);
+        }
+        c.d->AddRectFilled(ImVec2(sx0, by0), ImVec2(sx1, by1), col, 2 * s);
+    }
+    const char* status = state == 0 ? "Off" : state == 2 ? "Muted or unavailable" : mic_source_label();
+    const ImU32 ink = state == 1 ? ui::kInk : ui::kDim;
+    const float text_max = std::max(20 * s, bx0 - va.x - pad_x - 8 * s);
+    ui::text_mid(c, c.f.body, 15.5f * s, va.x + pad_x, va.y + rh * 0.5f, ink,
+                 fit(c, c.f.body, 15.5f * s, text_max, status, false).c_str());
+    if (selected) ui::glow(c, va, vb);
+}
 
 /// Draws a row's value cell (slider, toggle, choice, or subpage arrow), shared between the full menu and tuning bar
 void row_value_cell(ui::Ctx& c, const Row& r, ImVec2 va, ImVec2 vb, bool selected, float* t0, float* t1) {
@@ -3785,6 +4130,8 @@ void row_value_cell(ui::Ctx& c, const Row& r, ImVec2 va, ImVec2 vb, bool selecte
         if (pending == &r) choice_cell(c, va, vb, "Press again to confirm", selected, false, false);
         else if (is_share_row(r)) choice_cell(c, va, vb, share_value.empty() ? "Save" : share_value, selected, false, false);   // (an action, not a page)
         else if (&r == &rows[kBugReportRow]) choice_cell(c, va, vb, bug_report_cell(), selected, false, false);   // (how the last report went)
+        else if (is_amiibo_action(r)) choice_cell(c, va, vb, amiibo_action_text(r), selected, false, false);   // (an action, not a page)
+        else if (is_mic_level_row(r)) mic_level_cell(c, va, vb, selected);
         else {
             choice_cell(c, va, vb, "", selected, false, false);
             ui::triangle(c, ImVec2(vb.x - 15 * s, mid), 10 * s, 1, selected ? ui::kGoldInk : ui::kInk);
@@ -3805,6 +4152,124 @@ void row_value_cell(ui::Ctx& c, const Row& r, ImVec2 va, ImVec2 vb, bool selecte
             choice_cell(c, va, vb, r.text(*r.value), selected, left, right, fixed);
         }
     }
+}
+
+// ---- (longshot) the Amiibo tab's figure card, at the top of the help column: the picture (or a silhouette), the figure's name,
+// series and ID, and what the reader is doing; on the reader, its edge in the menu's accent. The picture's texture is made
+// while the card shows it (the tab open) and let go when the figure changes (ui::picture_make, picture_drop: vk_imgui.cpp)
+ImTextureData* amiibo_tex = nullptr;
+int amiibo_tex_at = -2;   // (the catalogue's place the texture is for, -1 none; -2 none made yet)
+void amiibo_picture_for(int at) {
+    if (at == amiibo_tex_at) return;
+    amiibo_tex_at = at;
+    if (amiibo_tex) ui::picture_drop(amiibo_tex), amiibo_tex = nullptr;
+    std::vector<uint8_t> rgba;   // (none, or one that does not read: the silhouette)
+    if (at >= 0 && amiibo::picture(game_folder_path() + "amiibo", amiibo_figs[at], rgba))
+        amiibo_tex = ui::picture_make(rgba.data(), amiibo_figs[at].w, amiibo_figs[at].h);
+}
+const char* amiibo_status_line(int st) {
+    if (!opts.amiibo_on) return "Amiibo emulation is off";   // (the game finds no reader, whatever the state was)
+    return st == 1 ? "The game is looking: touch to use" : st == 2 ? "On the reader" : st == 3 ? "Removed" : st == 4 ? "Read"
+                                                                                                         : "Not looking for amiibo";
+}
+/// The card from y0 between x0 and x1: its foot
+float amiibo_card(ui::Ctx& c, float x0, float x1, float y0) {
+    const float s = c.s, pad = 18 * s;
+    if (amiibo_figs.empty()) {
+        const char* t = "No amiibo catalogue: build again with Download amiibo ticked.";
+        const float h = ui::para(c, c.f.body, 18 * s, ImVec2(), 0, t, x1 - x0 - 2 * pad, false), y1 = y0 + h + 2 * pad;
+        ui::box(c, ImVec2(x0, y0), ImVec2(x1, y1));
+        ui::para(c, c.f.body, 18 * s, ImVec2(x0 + pad, y0 + pad), ui::kInk, t, x1 - x0 - 2 * pad);
+        return y1;
+    }
+    const int at = amiibo_at_now(), st = amiibo_state();
+    amiibo_picture_for(at);
+    const float ph = 150 * s, pw = ph * 0.8f, y1 = y0 + ph + 2 * pad;   // (the pictures are at most 144x180)
+    ui::box(c, ImVec2(x0, y0), ImVec2(x1, y1));
+    if (amiibo_on_reader(st)) {   // (a glow: the accent, fading outwards)
+        for (int i = 3; i >= 1; i--)
+            c.d->AddRect(ImVec2(x0 - 2.0f * i * s, y0 - 2.0f * i * s), ImVec2(x1 + 2.0f * i * s, y1 + 2.0f * i * s),
+                         ui::alpha(ui::kAccent, 0.14f * (4 - i)), 3 * s, 0, 2 * s);
+        c.d->AddRect(ImVec2(x0, y0), ImVec2(x1, y1), ui::kAccent, 0, 0, 2 * s);
+    }
+    const ImVec2 pa(x0 + pad, y0 + pad), pb(x0 + pad + pw, y0 + pad + ph);
+    if (amiibo_tex) {   // (whole, in its own shape, in the middle of its place)
+        const amiibo::Figure& f = amiibo_figs[at];
+        const float k = std::min(pw / f.w, ph / f.h), w = f.w * k, h = f.h * k;
+        const ImVec2 a(pa.x + (pw - w) * 0.5f, pa.y + (ph - h) * 0.5f);
+        c.d->AddImage(amiibo_tex->GetTexRef(), a, ImVec2(a.x + w, a.y + h));
+    } else {   // (a silhouette: a figure's rounded body on its stand)
+        const ImU32 dim = ui::alpha(ui::kDim, 0.45f);
+        c.d->AddRectFilled(ImVec2(pa.x + pw * 0.22f, pa.y + ph * 0.06f), ImVec2(pb.x - pw * 0.22f, pb.y - ph * 0.18f), dim, pw * 0.28f);
+        c.d->AddRectFilled(ImVec2(pa.x + pw * 0.06f, pb.y - ph * 0.14f), ImVec2(pb.x - pw * 0.06f, pb.y), dim, 6 * s);
+    }
+    const float tx = pb.x + pad, room = x1 - pad - tx;
+    if (room > 40 * s) {
+        const amiibo::Figure* f = at >= 0 ? &amiibo_figs[at] : nullptr;
+        float y = y0 + pad;
+        ui::text(c, c.f.heading, 21 * s, ImVec2(tx, y), ui::kInkBright, fit(c, c.f.heading, 21 * s, room, f ? f->name : "No figure", false).c_str());
+        y += 32 * s;
+        if (f) {
+            ui::text(c, c.f.body, 17 * s, ImVec2(tx, y), ui::kSoft, fit(c, c.f.body, 17 * s, room, f->series, false).c_str());
+            y += 26 * s;
+            ui::text(c, c.f.body, 15 * s, ImVec2(tx, y), ui::kDim, ("ID " + amiibo::id_hex(f->id)).c_str());
+        }
+        const float sy = y1 - pad - 10 * s;
+        const ImU32 col = amiibo_on_reader(st) ? ui::kAccent : ui::kInk;
+        ui::diamond(c, ImVec2(tx + 5 * s, sy), 4 * s, col);
+        ui::text_mid(c, c.f.strong, 16 * s, tx + 18 * s, sy, col, fit(c, c.f.strong, 16 * s, room - 18 * s, amiibo_status_line(st), false).c_str());
+    }
+    return y1;
+}
+
+void draw_mods(ui::Ctx& c, float left, float right, float banner) {
+    const float s = c.s, top = banner + 24 * s, pitch = 48 * s, height = 40 * s;
+    const float x0 = left + 44 * s, x1 = right - 44 * s, split = x0 + (x1 - x0) * 0.5f;
+    const float bar = ui::prompt_bar_top(c);
+    const int count = host && host->mods_count ? host->mods_count() : 0;
+    const int selected = tab_selected[TAB_MODS];
+    HosModInfo current{};
+    const bool has_selection = count && host->mods_info(selected, &current);
+    const bool toggle = has_selection && (current.status == HOS_MOD_OK || current.saved_enabled);
+    marquee_max = 0;
+    if (!count) {
+        const char* root = host && host->mods_root ? host->mods_root() : "";
+        ui::text(c, c.f.strong, 20 * s, ImVec2(x0, top), ui::kInk, "Copy ZIP files to the mods folder:");
+        ui::para(c, c.f.body, 18 * s, ImVec2(x0, top + 34 * s), ui::kSoft, root, x1 - x0);
+    } else {
+        const float bottom = bar - 92 * s;
+        int shown = 0;
+        const float first = scroll_rows(TAB_MODS, count, selected, top, bottom, pitch, &shown);
+        scroll_bar(c, left + 20 * s, top, top + shown * pitch - (pitch - height), count, shown, first);
+        c.d->PushClipRect(ImVec2(left, top - 8 * s), ImVec2(right, bottom + 8 * s));
+        for (int i = std::max(0, (int)first - 1); i < count; i++) {
+            const float y = top + (i - first) * pitch;
+            if (y > bottom + 8 * s) break;
+            if (y + height < top - 8 * s) continue;
+            HosModInfo mod{};
+            if (!host->mods_info(i, &mod)) continue;
+            const bool valid = mod.status == HOS_MOD_OK;
+            const bool pending_restart = mod.saved_enabled != mod.loaded_enabled;
+            std::string state = i18n::tr(valid ? (mod.saved_enabled ? "Enabled" : "Disabled") :
+                                             (mod.status == HOS_MOD_INCOMPATIBLE ? "Incompatible" : "Invalid"));
+            if (valid && pending_restart) state += std::string(" \xc2\xb7 ") + i18n::tr("Restart to apply");
+            name_cell(c, ImVec2(x0, y), ImVec2(split, y + height), mod.name, i == selected, pending_restart);
+            choice_cell(c, ImVec2(split, y), ImVec2(x1, y + height), state, i == selected, false, false, !valid);
+            hits.add(x0, std::max(y, top - 8 * s), x1, std::min(y + height, bottom + 8 * s),
+                     menu_hit::kRow, i, split, x1);
+        }
+        c.d->PopClipRect();
+        if (has_selection) {
+            ui::text(c, c.f.body, 16 * s, ImVec2(x0, bottom + 18 * s), ui::kSoft,
+                     fit(c, c.f.body, 16 * s, x1 - x0, current.id, false).c_str());
+            const std::string detail = mods_error[0] ?
+                std::string(i18n::tr("Could not save mod preference")) + " (" + mods_error + ")" : current.reason;
+            if (!detail.empty()) ui::para(c, c.f.body, 16 * s, ImVec2(x0, bottom + 42 * s), ui::kInk, detail.c_str(), x1 - x0);
+        }
+    }
+    ui::Prompt prompts[] = {{ui::kTabs, "Tabs"}, {ui::kBack, "Close"},
+                            {ui::kUpDown, "Choose"}, {ui::kConfirm, "Toggle"}};
+    ui::prompt_bar(c, prompts, toggle ? 4 : count ? 3 : 2);
 }
 
 void draw_options(ui::Ctx& c) {
@@ -3867,13 +4332,23 @@ void draw_options(ui::Ctx& c) {
     float cx0, cx1, hx0, hx1;
     bool narrow;
     columns(c, &cx0, &cx1, &hx0, &hx1, &narrow);
+    if (cur_tab == TAB_MODS) {
+        column(c, cx0, hx1, hh);
+        draw_mods(c, cx0, hx1, hh);
+        return;
+    }
     column(c, cx0, cx1, hh);
     const int count = tab_row_count(cur_tab), sel = tab_selected[cur_tab];
     const Row& selr = rows[tab_row_to_global(cur_tab, sel)];
     const FieldRow* field = field_row(selr);   // (longshot: a text field: why Enter did not take it, while it is edited)
     const char* hint = selr.value && selr.hint ? selr.hint(*selr.value, -1) : field && editing == field->field ? edit_why : nullptr;
     if (is_share_row(selr) && !share_said.empty()) hint = share_said.c_str();   // (what the last save did)
+    if (is_freeze_row(selr) || is_skipped_row(selr)) hint = freeze_hint(selr);   // (which shader, and whether it is left out)
     if (&selr == &rows[kBugReportRow]) hint = bug_report_hint();   // (the Bug report: where it was saved, or why not)
+    if (is_mic_level_row(selr)) hint = hn_mic_level(0, -1);
+    // (longshot: the Amiibo tab's figure card above the help; on a narrow window no room for it, the reader's state in the hint)
+    const float amiibo_foot = cur_tab == TAB_AMIIBO && !narrow ? amiibo_card(c, hx0, hx1, hh + 26 * s) + 16 * s : 0;
+    if (cur_tab == TAB_AMIIBO && narrow && !hint) hint = amiibo_figs.empty() ? "No amiibo catalogue: build again with Download amiibo ticked." : amiibo_status_line(amiibo_state());
     const std::string pending_line = (cur_tab == TAB_GRAPHICS || cur_tab == TAB_DEBUG) && restart_pending() ? restart_line(c, 16 * s, hx1 - hx0 - 66 * s) : "";
     static float help_tall = 0, help_tall_w = 0;
     static std::string help_said;   // (Save my pipeline list's line as measured: measured again when it changes)
@@ -3904,8 +4379,9 @@ void draw_options(ui::Ctx& c) {
         } else if (selr.cheat >= 0) {
             if (const char* says = cheat_confirm(selr.cheat)) prompt_list[prompts_n++] = {ui::kConfirm, says};
             prompt_list[prompts_n++] = {ui::kCompact, "Compact", compact_key_name};
-        } else {
-            prompt_list[prompts_n++] = {ui::kConfirm, confirms ? (pending == &selr ? "Confirm" : selr.name) : &selr == &rows[kBugReportRow] || is_share_row(selr) ? "Save" : "Open"};
+        } else if (!is_mic_level_row(selr)) {
+            prompt_list[prompts_n++] = {ui::kConfirm, confirms ? (pending == &selr ? "Confirm" : selr.name) : is_amiibo_action(selr) ? amiibo_action_text(selr) :
+                                                      &selr == &rows[kBugReportRow] || is_share_row(selr) ? "Save" : "Open"};
         }
         if (cur_tab == TAB_MOTION || cur_tab == TAB_FPS_DEV) prompt_list[prompts_n++] = {ui::kBack, "Back"};   // (Esc: to Controls, or Gameplay)
         else {
@@ -3922,8 +4398,8 @@ void draw_options(ui::Ctx& c) {
         help_box(c, hx0, hx1, bottom + 8 * s, selr.name, selr.help, hint, pending_line.empty() ? nullptr : pending_line.c_str(), help_tall,
                  after, bottom + 8 * s, bar_top - 10 * s);
     } else {
-        help_box(c, hx0, hx1, std::max(hh + 26 * s, c.h * 0.30f), selr.name, selr.help, hint,
-                 pending_line.empty() ? nullptr : pending_line.c_str(), help_tall, after, hh + 18 * s, bar_top - 12 * s);
+        help_box(c, hx0, hx1, std::max({hh + 26 * s, c.h * 0.30f, amiibo_foot}), selr.name, selr.help, hint,
+                 pending_line.empty() ? nullptr : pending_line.c_str(), help_tall, after, std::max(hh + 18 * s, amiibo_foot), bar_top - 12 * s);
     }
     const float rh = 40 * s, pitch = 48 * s, top = hh + 24 * s, rx0 = cx0 + 44 * s, rx1 = cx1 - 44 * s, split = rx0 + (rx1 - rx0) * 0.55f;
     if (cur_tab == TAB_DEBUG) {   // (the Debug tab: its own layout of the same rows)
@@ -4516,6 +4992,8 @@ void draw_menu(ui::Ctx& c) {
     menu_ox = std::floor((c.w - k.w) * 0.5f);
     const int vtx0 = c.d->VtxBuffer.Size, cmd0 = c.d->CmdBuffer.Size;
     hits.clear(0, 0, k.w, k.h);
+    const bool want_mic_preview = !debug_warning && page == 0 && !(quick_debug && cur_tab == TAB_DEBUG) && !tune_mode && cur_tab == TAB_AUDIO && opts.mic != 0;
+    mic_preview_sync(want_mic_preview);
     if (debug_warning) draw_debug_warning(k);
     else if (page == 5) draw_ask(k);
     else if (page == 1) draw_controls(k);
@@ -4630,6 +5108,65 @@ float fps_scale(const ui::Ctx& c) {
     return std::min(fixed[opts.fps_size - 1], c.h / 720.0f * 1.3f);
 }
 
+static float memory_graph_height(float s) { return 74 * s; }
+
+static void draw_memory_graph(ui::Ctx& c, float x0, float y, float width, float s) {
+    namespace ms = memory_graph_stats;
+    static ms::Sample samples[ms::kCapacity];
+    const int64_t now = fps_clock();
+    const ms::Summary summary = fps_memory_graph(now, samples, ms::kCapacity);
+    const float line_h = 15 * s, graph_h = 38 * s;
+    const ImU32 used_col = ui::rgba(255, 174, 76), free_col = ui::rgba(96, 190, 255);
+    const Tab lab(c.f.body, 11 * s), val(c.f.strong, 11 * s);
+    char used[24] = "-", free[24] = "-", min_used[24] = "-", max_used[24] = "-";
+    if (summary.count) {
+        ms::text(used, sizeof used, summary.current.used);
+        ms::text(free, sizeof free, summary.current.total - summary.current.used);
+        ms::text(min_used, sizeof min_used, summary.min_used);
+        ms::text(max_used, sizeof max_used, summary.max_used);
+    }
+    lab.draw(c.d, x0, y, used_col, "Used", s);
+    val.draw(c.d, x0 + width * 0.25f, y, used_col, used, s);
+    lab.draw(c.d, x0 + width * 0.52f, y, free_col, "Free", s);
+    val.draw(c.d, x0 + width - val.width(free), y, free_col, free, s);
+
+    const float gy0 = y + line_h, gy1 = gy0 + graph_h;
+    c.d->AddLine(ImVec2(x0, gy1 + 0.5f), ImVec2(x0 + width, gy1 + 0.5f), ui::rgba(255, 255, 255, 65),
+                 std::max(1.0f, s));
+    if (summary.count && summary.current.total) {
+        const auto yv = [&](uint64_t bytes) {
+            return gy1 - graph_h * std::clamp(bytes / (double)summary.current.total, 0.0, 1.0);
+        };
+        const auto dashed = [&](float yy, ImU32 color) {
+            for (float x = x0; x < x0 + width; x += 5 * s)
+                c.d->AddLine(ImVec2(x, yy), ImVec2(std::min(x + 2.5f * s, x0 + width), yy), color, std::max(1.0f, s));
+        };
+        dashed(yv(summary.min_used), ui::rgba(255, 174, 76, 100));
+        dashed(yv(summary.max_used), ui::rgba(255, 110, 85, 150));
+        static ImVec2 used_pts[ms::kCapacity], free_pts[ms::kCapacity];
+        int n = 0;
+        for (; n < summary.count; n++) {
+            const ms::Sample& sample = samples[n];
+            const float x = x0 + width * std::clamp((sample.at_ns - (now - ms::kWindowNs)) / (double)ms::kWindowNs, 0.0, 1.0);
+            const uint64_t sample_free = sample.total - sample.used;
+            used_pts[n] = ImVec2(x, yv(sample.used));
+            free_pts[n] = ImVec2(x, yv(sample_free));
+        }
+        if (n >= 2) {
+            c.d->AddPolyline(used_pts, n, used_col, ImDrawFlags_None, std::max(1.0f, 1.5f * s));
+            c.d->AddPolyline(free_pts, n, free_col, ImDrawFlags_None, std::max(1.0f, 1.5f * s));
+        }
+    } else {
+        lab.draw(c.d, x0 + 5 * s, gy0 + 10 * s, ui::kSoft, "Collecting memory samples", s);
+    }
+    const float footer_y = gy1 + 3 * s;
+    char min_text[36], max_text[36];
+    snprintf(min_text, sizeof min_text, "Min %s", min_used);
+    snprintf(max_text, sizeof max_text, "Max %s", max_used);
+    lab.draw(c.d, x0, footer_y, ui::kSoft, min_text, s);
+    lab.draw(c.d, x0 + width - lab.width(max_text), footer_y, ui::kSoft, max_text, s);
+}
+
 /// The FPS counter, in the corner the FPS counter position row chooses (the safe area's; under the banner at the top right
 /// while the menu is open, unless it fits beside the menu's column on a very wide window). The number as it always looked:
 /// green outlined bold, "FPS" small beside it, the frame generation line under them, no plate (#1957, v2.0.14's paint_fps).
@@ -4642,15 +5179,33 @@ float fps_scale(const ui::Ctx& c) {
 void draw_fps(ui::Ctx& c, bool under_banner) {
     namespace fs = fps_stats;
     int level = fs::level_of(opts.show_fps);
+    if (level == fs::kOff) {
+        if (opts.show_memory_graph) {
+            const float s = fps_scale(c), width = 208 * s, height = memory_graph_height(s);
+            int corner = std::clamp(opts.fps_corner, 0, 3);
+            const bool beside = menu_ox >= width + 2 * c.safe + 8 * s;
+            if (under_banner && !tune_mode && !beside) corner = 0;
+            const bool left = (corner & 1) != 0, bottom = corner >= 2;
+            const float x0 = left ? c.safe : c.w - c.safe - width;
+            const float clock_pad = (!bottom && !left && !under_banner && opts.show_clock > 0) ? 24 * s : 0.0f;
+            const float top = bottom ? c.h - c.safe - height
+                                     : under_banner && !tune_mode ? banner_h(c) + 10 * s : c.safe + clock_pad;
+            draw_memory_graph(c, x0, top, width, s);
+        }
+        return;
+    }
     const float s = fps_scale(c), big = 28 * s, small = 13 * s, label = 12 * s;
     const ImU32 green = ui::rgba(72, 255, 110), ink = ui::kInkBright, dim = ui::kSoft, soft = ui::kInk;
     const Tab num(c.f.strong, big), tab(c.f.strong, small), lab(c.f.strong, label);
     const float nw = num.width(fps_text), lw = ui::size_of(c.f.strong, small, "FPS").x;
     const float sw = fps_sub[0] ? tab.width(fps_sub) : 0;
     const float gw = (fs::level_of(opts.show_fps) >= fs::kBreakdown ? 280 : 208) * s;   // (the column's width from the graph on; wider with the lanes)
+    const bool memory_graph = opts.show_memory_graph != 0;
     // (while the menu is open: the top right under the banner, the number and the frame time only, unless the window is so much
     // wider than 16:9 that the column fits beside the menu's, in its own corner)
-    const bool beside = menu_ox >= (level >= fs::kGraph ? gw : nw + lw) + 2 * c.safe + 8 * s;
+    const float used_width = memory_graph ? std::max(gw, level >= fs::kGraph ? gw : nw + lw)
+                                          : (level >= fs::kGraph ? gw : nw + lw);
+    const bool beside = menu_ox >= used_width + 2 * c.safe + 8 * s;
     int corner = std::clamp(opts.fps_corner, 0, 3);
     if (under_banner && !tune_mode && !beside) corner = 0, level = std::min(level, (int)fs::kFrameTime);
     const bool left = corner & 1, bottom = corner >= 2;
@@ -4690,9 +5245,13 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
     const bool hw_lines = footer && opts.fps_dev_show[fs::kDevLines];
     const int foot = (footer ? 1 : 0) + (hw_lines ? 3 : 0);
     if (foot) h += 6 * s + foot * lh;
+    const float memory_h = memory_graph ? memory_graph_height(s) : 0.0f;
+    const float memory_gap = memory_graph ? 8 * s : 0.0f;
+    h += memory_h + memory_gap;
     const float edge = left ? c.safe : c.w - c.safe;
     const float clock_pad = (!bottom && !left && !under_banner && opts.show_clock > 0) ? 24 * s : 0.0f;
     const float top = bottom ? c.h - c.safe - h : under_banner && !tune_mode && page != 5 && !beside ? banner_h(c) + 10 * s : c.safe + clock_pad;
+    const float memory_y = top + h - (foot ? 6 * s + foot * lh : 0.0f) - memory_h;
     // (x for a width at the column's edge)
     const auto at = [&](float w) { return left ? edge : edge - w; };
     // (the number's colour: at FPS the classic green whatever the rate, the counter as it always was (#1957); from Frame time on
@@ -4760,7 +5319,10 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
         float fy = top + h - foot * lh;
         for (int i = 0; i < foot; i++) lab.draw(c.d, at(lab.width(fit[i].c_str())), fy + 1 * s, soft, fit[i].c_str(), s), fy += lh;
     }
-    if (level < fs::kGraph) return;
+    if (level < fs::kGraph) {
+        if (memory_graph) draw_memory_graph(c, at(gw), memory_y, gw, s);
+        return;
+    }
     // (the graph)
     constexpr int kCols = 64;   // (wider columns, the lanes' parts readable)
     static fs::Frame col[kCols];
@@ -4899,7 +5461,10 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
         }
     }
     c.d->PopClipRect();
-    if (!parts) return;
+    if (!parts) {
+        if (memory_graph) draw_memory_graph(c, at(gw), memory_y, gw, s);
+        return;
+    }
     // (longshot) the render thread's lane: its frame in ms on the frame graph's scale (its own height), the work and the waits
     // stacked and idle left empty, so a column's height is what the render thread spent of the frame; the cap's line and the
     // top's value beside it, as the frame graph's
@@ -4992,7 +5557,10 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
     cell(0, 0, false, "Shaders built (4 s)", fps_built_text, strcmp(fps_built_text, "0") ? red : dim);
     cell(1, 0, false, "Draws left out (4 s)", fps_left_text, strcmp(fps_left_text, "0") ? red : dim);
     by += lh;
-    if (level < fs::kDev || !dev_shown) return;
+    if (level < fs::kDev || !dev_shown) {
+        if (memory_graph) draw_memory_graph(c, at(gw), memory_y, gw, s);
+        return;
+    }
     // (Dev: the renderer's own numbers, for debugging; those the details page leaves on)
     c.d->AddLine(ImVec2(x0, std::floor(by + 3 * s) + 0.5f), ImVec2(x1, std::floor(by + 3 * s) + 0.5f), ui::rgba(255, 255, 255, 40), std::max(1.0f, s));
     by += 6 * s;
@@ -5006,6 +5574,7 @@ void draw_fps(ui::Ctx& c, bool under_banner) {
         if (d.b >= 0) dev_cell(1, d.b);
         by += lh;
     }
+    if (memory_graph) draw_memory_graph(c, at(gw), memory_y, gw, s);
 }
 
 /// The start-up screen: the logo, the wordmark, what the start is doing, a bar, on a warm dark. A little below the middle; what
@@ -5145,6 +5714,8 @@ void menu_init() {
         const char* hearts = getenv("HOS_OOT_PROTECT_HEARTS");
         protect_hearts.store(hearts && !strcmp(hearts, "1"));
     }
+    amiibo_load();        // (longshot: the Amiibo tab's catalogue first, so the file's series= falls in the Series row's range)
+    amiibo_rows_sync();
     if (FILE* f = fopen(ini_path().c_str(), "r")) {
         char line[4096]; // Endpoint IDs are opaque and must not be cut into multiple settings.
         bool has_resolution = false;
@@ -5165,7 +5736,7 @@ void menu_init() {
             // folder before the game ever started: still a first start, so Auto (this PC) chooses as it would with no file)
             has_options |= strcmp(line, "compile_shaders") != 0;
             for (Row& r : rows) {
-                if (!r.value || r.value == &opts.game_lang || strcmp(line, ini_key(r))) continue;
+                if (!r.value || r.value == &opts.game_lang || r.value == &opts.amiibo_figure || strcmp(line, ini_key(r))) continue;
                 const int v = atoi(eq + 1);
                 *r.value = r.value == &opts.output_res ? parse_output(eq + 1) : std::min(std::max(v, r.lo), r.hi);
             }
@@ -5187,6 +5758,9 @@ void menu_init() {
             if (!strcmp(line, "menu_size") && atoi(eq + 1) == 0) menu_auto = true;
             if (!strcmp(line, "auto_for")) auto_for = strtoull(eq + 1, nullptr, 16);
             if (!strcmp(line, "gpu_device_id")) gpu_saved_card.assign(eq + 1, strcspn(eq + 1, " \t\r\n"));   // (menu_set_gpu_count)
+            if (!strcmp(line, "gpu_skip")) gpu_skip::from_text(eq + 1);   // (the Debug tab's skipped shaders, gpu_skip.h)
+            if (!strcmp(line, "amiibo_figure_id"))   // (the Amiibo tab's figure by its ID: found in the catalogue by amiibo_restore)
+                snprintf(opts.amiibo_id, sizeof opts.amiibo_id, "%.*s", (int)strcspn(eq + 1, " \t\r\n"), eq + 1);
             if (!strcmp(line, "auto_tuned")) auto_tuned = strtoull(eq + 1, nullptr, 16);
             if (!strcmp(line, "auto_steps")) {
                 int steps = 0, down = 0;
@@ -5263,6 +5837,7 @@ void menu_init() {
     if (opts.preset == kAutoPreset && !has_memory_budget) opts.budget = 0;   // (Auto: its tier's, menu_auto_for_gpu)
     menu_debug_rows(opts.descriptor_reuse, opts.sampler_cache);   // (the Debug rows that apply in play: what was loaded)
     fps_level_now.store(fps_stats::level_of(opts.show_fps), std::memory_order_relaxed);
+    fps_memory_graph_now.store(opts.show_memory_graph != 0, std::memory_order_relaxed);
     output_field_show();   // (longshot: Custom output size, the size of the player's own, as the file has it)
     // (the environment over the saved rows, for this run only: env_override, save)
     // (1 is Auto, a frame for each of the display's refreshes: with 2 as the least, and the console setting 2 at every
@@ -5285,6 +5860,8 @@ void menu_init() {
     }
     outputs_sync();   // (the Aspect ratio follows the size read)
     restart_init();   // (what this run started with: the rows that take a restart differ from it once changed)
+    amiibo_restore();   // (longshot: the saved figure, by its ID; then the host told the switches and the figure)
+    amiibo_tick();
 }
 
 /// (longshot) The Quality preset "Auto (this PC)", once the card is chosen (vk_main.cpp pick_device): the profile auto_settings.h
@@ -5590,7 +6167,7 @@ void menu_option_set(int id, int value) {
 // its own thread: menu_mu keeps them apart from menu_tick (the present's thread) and from menu_option_set (the game's)
 bool bridge_row(int i) { return rows[i].value && !rows[i].heading && rows[i].cheat < 0 && row_shown(i); }
 void bridge_fill(int i, MkwVkSetting* out) {
-    static const char* const tabs[] = {"graphics", "audio", "gameplay", "controls", "debug", "motion", "gameplay", "controls"};
+    static const char* const tabs[] = {"graphics", "audio", "gameplay", "controls", "amiibo", "debug", "mods", "motion", "gameplay", "controls"};
     static_assert(sizeof tabs / sizeof tabs[0] == TAB_PAGE + 1, "a name for each MenuTab");
     const Row& r = rows[i];
     *out = MkwVkSetting{};
@@ -5906,6 +6483,7 @@ void menu_tick() {
     share_finish();   // (Save my pipeline list's worker, done)
     fullscreen_tick();
     game_lang_tick();
+    amiibo_tick();   // (longshot: what the Amiibo tab's rows say, to the host, when it changed)
     outputs_follow_screen();
     enum { K_N = 18 };
     static bool held[K_N];
@@ -6109,6 +6687,10 @@ void menu_tick() {
         if (open_now.load()) dlss_probe(), fsr4_probe(), xess_probe();   // (whether the Upscaler row can offer DLSS, FSR and XeSS: asked once)
         if (open_now.load()) refresh_mics();   // (the microphones as they are now)
         if (open_now.load()) refresh_outputs();
+        if (open_now.load() && cur_tab == TAB_MODS && host && host->mods_refresh) {
+            host->mods_refresh();
+            mods_error[0] = 0;
+        }
     }
     if (open_now.load() && debug_warning) {
         if (press[3] || press[4]) debug_warning_choice = 1 - debug_warning_choice, changed = true;
@@ -6319,6 +6901,7 @@ void menu_tick() {
             if (teleport_choice != was) teleport_follow = true, changed = true;
         }
     } else if (open_now.load()) {
+        const int previous_tab = cur_tab;
         if (mouse) {   // (the mouse: see the top of this file)
             const menu_hit::Hit hit = hits.at((float)mx, (float)my);
             const int ht = hit.part == menu_hit::kTab ? hit.index : hit.part == menu_hit::kTabPrev ? TAB_COUNT
@@ -6341,6 +6924,7 @@ void menu_tick() {
                 // is, with its row of context, the top row slid down under a cursor that stayed put, and the next click took
                 // the row above: picking the Upscaler changed the Output resolution, and the menu asked to restart)
                 sel = hit.index, scrolled_to[cur_tab] = sel, changed = true;
+                if (cur_tab == TAB_MODS) mods_error[0] = 0;
             }
             if ((ptr.pressed & HOS_MOUSE_LEFT) && drag_row < 0) {
                 if (hit.part == menu_hit::kTabPrev) tab_left = true;
@@ -6352,6 +6936,8 @@ void menu_tick() {
                     const int v = menu_hit::slider_value(hit.permille, d.lo, d.hi, d.step);
                     if (v != *d.value) set_row(d, v, v > *d.value ? 1 : -1, false);
                     changed = true;
+                } else if (hit.part == menu_hit::kRow && cur_tab == TAB_MODS) {
+                    press[7] = true;
                 } else if (hit.part == menu_hit::kRow) {
                     Row& d = rows[tab_row_to_global(cur_tab, hit.index)];
                     if (!d.value && d.cheat >= 0 && (cheat_chooses(d.cheat) || age_shown(d.cheat) || d.cheat <= 1 || d.cheat == 7) &&
@@ -6374,7 +6960,7 @@ void menu_tick() {
         if (tune_down && (press[12] || tab_left || tab_right || press[1] || press[2] || press[3] || press[4] || press[5] || press[7] || ptr.pressed))
             tune_cancelled = true;
         const bool tune_toggle = tune_release || pad(HOS_PAD_WEST);
-        if (tune_toggle && listening == 0) tune_mode = !tune_mode, changed = true;
+        if (tune_toggle && listening == 0 && cur_tab != TAB_MODS) tune_mode = !tune_mode, changed = true;
         if (press[5] && cur_tab == TAB_MOTION) cur_tab = TAB_CONTROLS, press[5] = false, changed = true;   // (back)
         if (press[5] && cur_tab == TAB_FPS_DEV) cur_tab = TAB_GAMEPLAY, press[5] = false, changed = true;   // (back)
         if (press[5] && pending) pending = nullptr, changed = true;   // (a Restart or Quit waiting for its second press: cancelled)
@@ -6387,58 +6973,96 @@ void menu_tick() {
         if ((tab_left || tab_right) && cur_tab == TAB_FPS_DEV) cur_tab = TAB_GAMEPLAY;
         if (tab_left) cur_tab = (cur_tab + TAB_COUNT - 1) % TAB_COUNT, changed = true;
         else if (tab_right) cur_tab = (cur_tab + 1) % TAB_COUNT, changed = true;
-        const int tab_count = tab_row_count(cur_tab);
-        int& selected = tab_selected[cur_tab];
-        if (selected >= tab_count) selected = tab_count - 1;   // (a row gone since: the debug tools turned off, HDR turned off: row_shown)
-        auto heading_at = [&](int k) { return rows[tab_row_to_global(cur_tab, k)].heading; };   // (stepped over)
-        if (heading_at(selected)) selected = (selected + 1) % tab_count;
-        if (cur_tab == TAB_DEBUG && (press[1] || press[2])) {   // (the Debug tab: in its layout's order, debug_rows)
-            selected = debug_step(selected, press[2] ? 1 : -1);
-            changed = true;
-        } else {
-            if (press[1]) {
-                do selected = (selected + tab_count - 1) % tab_count;
-                while (heading_at(selected));
-                changed = true;
-            }
-            if (press[2]) {
-                do selected = (selected + 1) % tab_count;
-                while (heading_at(selected));
-                changed = true;
-            }
-        }
-        Row& r = rows[tab_row_to_global(cur_tab, selected)];
-        const bool confirm_selected = &r == &rows[kQuitRow] || &r == &rows[kRestartRow];
-        if (pending && (pending != &r || !mine)) pending = nullptr, changed = true;
-        if (press[7] && confirm_selected) {
-            if (mine && !press[5]) {
-                if (pending != &r) {
-                    pending = &r, changed = true;
-                } else {   // (as Restart now: saved first, as the window's own close does not force the pipeline cache)
-                    save();
-                    pipeline_cache_save(true);
-                    pending = nullptr;
-                    if (&r == &rows[kRestartRow]) {   // (the restart question's Restart now: the window closes, then the game starts again)
-                        logf("menu: restart");
-                        open_now = false, changed = true;
-                        if (const HWND window = app_window()) PostMessageA(window, WM_APP + 9, 0, 0);
-                    } else if (const HWND window = app_window()) {
-                        PostMessageA(window, WM_CLOSE, 0, 0);
+        if (cur_tab == TAB_MODS) {
+            tune_mode = false;
+            pending = nullptr;
+            if (open_now.load() && host && host->mods_refresh) {
+                if (previous_tab != TAB_MODS) {
+                    host->mods_refresh();
+                    mods_error[0] = 0;
+                }
+                const int count = host->mods_count();
+                int& selected = tab_selected[TAB_MODS];
+                selected = std::clamp(selected, 0, std::max(0, count - 1));
+                const int step = press[2] - press[1];
+                if (count && step) {
+                    selected = (selected + step + count) % count;
+                    mods_error[0] = 0;
+                    changed = true;
+                }
+                if (count && (press[7] || press[3] || press[4]) && !press[5]) {
+                    HosModInfo mod{};
+                    if (host->mods_info(selected, &mod)) {
+                        const int want = press[7] ? !mod.saved_enabled : press[4];
+                        if (want != mod.saved_enabled && (mod.status == HOS_MOD_OK || !want))
+                            host->mods_set_enabled(mod.id, want, mods_error, sizeof mods_error);
+                        changed = true;
                     }
                 }
             }
-        } else if (r.cheat >= 0) cheat_press(r.cheat, press, changed);   // (a debug tool: on the Debug tab itself)
-        else if (press[7] && is_motion_row(r)) cur_tab = TAB_MOTION, tab_selected[TAB_MOTION] = 0, press[7] = false, changed = true;
-        else if (press[7] && is_fps_dev_row(r)) cur_tab = TAB_FPS_DEV, tab_selected[TAB_FPS_DEV] = 0, press[7] = false, changed = true;
-        else if (press[7] && is_share_row(r)) share_pipeline_list(), press[7] = false, changed = true;
-        else if (press[7] && is_laptop_row(r)) weak_laptop_apply(), press[7] = false, changed = true;
-        else if (press[7] && &r == &rows[kBugReportRow]) bug_report_save(), press[7] = false, changed = true;
-        else if (const FieldRow* f = press[7] ? field_row(r) : nullptr) edit_start(*f->field, f->apply), changed = true;   // (longshot)
-        else if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = menu_hit::kCtlPrimary, changed = true;
-        if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or A, as Right)
-            if (press[7]) press[4] = true;
-            set_row(r, *r.value + (press[4] ? r.step : -r.step), press[4] ? 1 : -1);
-            changed = true;
+        } else {
+            const int tab_count = tab_row_count(cur_tab);
+            int& selected = tab_selected[cur_tab];
+            if (selected >= tab_count) selected = tab_count - 1;   // (a row gone since: the debug tools turned off, HDR turned off: row_shown)
+            auto heading_at = [&](int k) { return rows[tab_row_to_global(cur_tab, k)].heading; };   // (stepped over)
+            if (heading_at(selected)) selected = (selected + 1) % tab_count;
+            if (cur_tab == TAB_DEBUG && (press[1] || press[2])) {   // (the Debug tab: in its layout's order, debug_rows)
+                selected = debug_step(selected, press[2] ? 1 : -1);
+                changed = true;
+            } else {
+                if (press[1]) {
+                    do selected = (selected + tab_count - 1) % tab_count;
+                    while (heading_at(selected));
+                    changed = true;
+                }
+                if (press[2]) {
+                    do selected = (selected + 1) % tab_count;
+                    while (heading_at(selected));
+                    changed = true;
+                }
+            }
+            Row& r = rows[tab_row_to_global(cur_tab, selected)];
+            const bool confirm_selected = &r == &rows[kQuitRow] || &r == &rows[kRestartRow];
+            if (pending && (pending != &r || !mine)) pending = nullptr, changed = true;
+            if (press[7] && confirm_selected) {
+                if (mine && !press[5]) {
+                    if (pending != &r) {
+                        pending = &r, changed = true;
+                    } else {   // (as Restart now: saved first, as the window's own close does not force the pipeline cache)
+                        save();
+                        pipeline_cache_save(true);
+                        pending = nullptr;
+                        if (&r == &rows[kRestartRow]) {   // (the restart question's Restart now: the window closes, then the game starts again)
+                            logf("menu: restart");
+                            open_now = false, changed = true;
+                            if (const HWND window = app_window()) PostMessageA(window, WM_APP + 9, 0, 0);
+                        } else if (const HWND window = app_window()) {
+                            PostMessageA(window, WM_CLOSE, 0, 0);
+                        }
+                    }
+                }
+            } else if (r.cheat >= 0) cheat_press(r.cheat, press, changed);   // (a debug tool: on the Debug tab itself)
+            else if (press[7] && is_motion_row(r)) cur_tab = TAB_MOTION, tab_selected[TAB_MOTION] = 0, press[7] = false, changed = true;
+            else if (press[7] && is_fps_dev_row(r)) cur_tab = TAB_FPS_DEV, tab_selected[TAB_FPS_DEV] = 0, press[7] = false, changed = true;
+            else if (press[7] && is_share_row(r)) share_pipeline_list(), press[7] = false, changed = true;
+            else if (press[7] && is_laptop_row(r)) weak_laptop_apply(), press[7] = false, changed = true;
+            else if (press[7] && is_freeze_row(r)) {   // (the shader the GPU last stopped on: left out from now on, and saved)
+                const uint64_t key = freeze_suspect().key;   // (one the build leaves out already is not added to the ini)
+                if (freeze_suspect().found && !gpu_skip::contains(key) && gpu_skip::add(key)) save();
+                press[7] = false, changed = true;
+            } else if (press[7] && is_skipped_row(r)) {   // (every one drawn again)
+                if (gpu_skip::total()) gpu_skip::restore_all(), save();   // (the builder's too, until the next start)
+                press[7] = false, changed = true;
+            }
+            else if (press[7] && &r == &rows[kBugReportRow]) bug_report_save(), press[7] = false, changed = true;
+            else if (press[7] && amiibo_press(r)) press[7] = false, changed = true;   // (Surprise me, Touch / Remove)
+            else if (const FieldRow* f = press[7] ? field_row(r) : nullptr) edit_start(*f->field, f->apply), changed = true;   // (longshot)
+            else if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = menu_hit::kCtlPrimary, changed = true;
+            if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or A, as Right)
+                if (press[7]) press[4] = true;
+                set_row(r, *r.value + (press[4] ? r.step : -r.step), press[4] ? 1 : -1);
+                changed = true;
+            }
         }
         const int64_t now = prof_now();
         if (changed) {   // (a new row or value: its name from the start, after a rest)
@@ -6466,6 +7090,7 @@ void menu_tick() {
         }
     }
     fps_level_now.store(fps_stats::level_of(opts.show_fps), std::memory_order_relaxed);   // (what vk_fps.cpp measures)
+    fps_memory_graph_now.store(opts.show_memory_graph != 0, std::memory_order_relaxed);
     if (opts.show_fps) {
         static int64_t next = 0, last_game = 0, last_shown = 0;
         const int64_t now = prof_now();
@@ -6508,9 +7133,10 @@ void draw_clock(ui::Ctx& c) {
 void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h) {
     const bool start = startup_on.load(std::memory_order_acquire);
     const bool fps = opts.show_fps && !start;   // (no game frames yet: not "0 FPS" over the start-up screen)
+    const bool memory = opts.show_memory_graph && !start;
     const bool clk = opts.show_clock > 0 && !start;
     const bool open = open_now.load(std::memory_order_relaxed);
-    if (!start && !fps && !clk && !open) {   // (nothing shows: no ImGui frame, no render pass)
+    if (!start && !fps && !memory && !clk && !open) {   // (nothing shows: no ImGui frame, no render pass)
         // (but a new window size or Menu size since the last bake: one frame with nothing drawn that bakes the menu's glyphs
         // and measures its page for the new size, so the next open has no hitch whatever was resized while nothing showed)
         if (prebake_needed(w, h) && ui::begin(w, h)) {
@@ -6534,8 +7160,9 @@ void menu_record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h) {
     prebake(c);   // (the menu's glyphs at this size, before it opens: no hitch then)
     if (start) draw_startup(c);   // (under the menu)
     if (open) draw_menu(c);
+    else mic_preview_sync(false);
     if (clk && !open) draw_clock(c);
-    if (fps) draw_fps(c, open);
+    if (fps || memory) draw_fps(c, open);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)
     ui::record(cmd, index, w, h);
 }
@@ -6544,13 +7171,18 @@ void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uin
     const bool open = open_now.load(std::memory_order_relaxed);
     const bool start = startup_on.load(std::memory_order_acquire);
     const bool fps = opts.show_fps && !start;
+    const bool memory = opts.show_memory_graph && !start;
     const bool clk = opts.show_clock > 0 && !start;
-    if (!open && !fps && !clk) return;
+    if (!open && !fps && !memory && !clk) {
+        mic_preview_sync(false);
+        return;
+    }
     if (!ui::begin(w, h)) return;
     ui::Ctx c = ui_ctx(w, h);
     if (open) draw_menu(c);
+    else mic_preview_sync(false);
     if (clk && !open) draw_clock(c);
-    if (fps) draw_fps(c, open);
+    if (fps || memory) draw_fps(c, open);
     ::mkwvk::rec::boundary(::mkwvk::rec::B_DIRECT);   // (Dear ImGui records into cmd directly, its backend through its own pointers: what this thread recorded through vk_work.h reaches cmd first)
     ui::record_to(cmd, image, view, w, h);
 }

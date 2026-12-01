@@ -1,9 +1,10 @@
 # Hookshot on the PS5
 
 This fork builds Hookshot (the static recompilation of *The Legend of Zelda: Ocarina of Time* for Nintendo Switch 2)
-as a native PS5 title, **PPSA99198**, on my homebrew stack: Mesa's RADV from
-[PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) and the platform layer of my
-[PS5_PayloadSDK](https://github.com/mihawk-99/PS5_PayloadSDK) fork. Upstream is
+as a native PS5 title, **PPSA99198**, on my homebrew stack: Mesa's RADV from my
+[PS5_Mesa](https://github.com/renan-marcel/PS5_Mesa) fork, built by
+[PS5_Vulkan](https://github.com/renan-marcel/PS5_Vulkan), and the platform layer of my
+[PS5_PayloadSDK](https://github.com/renan-marcel/PS5_PayloadSDK) fork. Upstream is
 [NotRexed/Hookshot](https://github.com/NotRexed/Hookshot) (the `upstream` remote); everything else here is upstream's.
 
 > [!IMPORTANT]
@@ -18,7 +19,8 @@ as a native PS5 title, **PPSA99198**, on my homebrew stack: Mesa's RADV from
 | Lift | The game's ARM64 code to C, from your `.nup`, as upstream does it | `nx2/nup.py --only exefs`, `nx2/lift.py --standalone --write` |
 | Compile | The lifted game, `host/` and `gpu/vk` for `x86_64-sie-ps5` (Zen 2) | `ps5/build.py` |
 | Link | One executable with RADV linked in, signed as the console's fake SELF | `ps5/tools/link.sh` (PS5_VulkanTemplate's link) |
-| Install | `dist/PPSA99198` to `/data/homebrew/PPSA99198`; `romfs/` is read in place from your `.nup` on the console (`HOS_PS5_NUP`, else `/data/lichii/roms/oot/oot.nup`, else `/data/prosperoeden/roms/oot/oot.nup`) | FTP, `host/ps5/nup_romfs.c` |
+| Data | The game's whole romfs from your `.nup` into the title folder's `Data/`, as plain files, damaged dump files replaced | `ps5/builder/game_data.py` (`nx2/nup.py` extract) |
+| Install | `dist/PPSA99198` with its `Data/` to `/data/homebrew/PPSA99198`; the console reads every game file from `Data/` and never the `.nup` | FTP, `host/hos_main.c` |
 
 Players do all of it with the Longshot PS5 Builder, a desktop program for Linux and Windows that carries everything but
 the game (`ps5/builder/README.md`). For development, `ps5/builder/build_kit.sh` fetches PS5_Mesa, PS5_PayloadSDK and
@@ -33,7 +35,7 @@ ps5/tools/build-ffmpeg.sh
 python3 -I ps5/build.py
 ```
 
-The Python packages are upstream's (`lz4 numpy capstone "unicorn>=2.1,<2.2" zstandard`). The Vulkan, SPIR-V and VMA
+The Python packages are upstream's (`lz4 numpy capstone "unicorn>=2.1,<2.2" zstandard`, and `pillow` for Download amiibo). The Vulkan, SPIR-V and VMA
 headers are upstream's pins (`scripts/linux/deps.sh`) in `.local/ps5-deps/cpm`.
 
 ## What is the PS5's
@@ -78,7 +80,8 @@ together.
       generation)
 - [ ] A scene's first frames: 0.3-0.6 s, 3 s where its shaders are met for the first time
 - [ ] Memory: Hyrule Castle Town ran out on arrival with textures of up to 1024 texels (two runs of three); the console's
-      default is 512 (`RX_VK_TEX_MAX_DIM`), where the town plays with 180-500 MiB of 13.2 GB free and a few shaders still
+      default is 512 (`RX_VK_TEX_MAX_DIM`; on a PS5 / PS5 Slim 1024 while the title's free memory is past the reserve and
+      512 MiB, `RX_VK_TEX_ROOMY_DIM`, gpu/vk/ps5_tex_tier.h), where the town plays with 180-500 MiB of 13.2 GB free and a few shaders still
       fail to translate for want of memory. The heap gives back what a burst of shader compiles took (PS5_PayloadSDK 55a2de0: 2.0 GB
       mapped after a start that compiles every pipeline, where it stayed at 3.4 with 0.7 in use). Images come from 32 MB
       blocks and the recordings' descriptor pools are an eighth of upstream's (`RX_VK_DESC_POOL_DIV=8`): the town's lowest
@@ -119,6 +122,27 @@ both: `RX_VK_FLASH=1` (one-frame flashes counted), `RX_VK_PEEK=<gpu addresses>` 
 capture armed by a program's first dispatch) and `RX_VK_DRAW_STATS_ADDRS`. The capture counts task and mesh shader
 invocations only where the driver offers them (`meshShaderQueries`): RADV does not on the console, and a query pool made with
 those counts all the same hung the GPU at the first capture.
+
+## What the console writes for a report
+
+stderr goes to the console's kernel log only, so what a person is asked to send back is written to files of its own,
+`<title folder>/logs/<name>` (`host/ps5/ps5_logfile.c`, 1 MB each, started over when already full):
+
+- **`logs/memory.txt`:** the console's memory and the renderer's, one line at each zone change (`why=zone`), 5 s after it
+  (`after`), every minute (`tick`) and just before a memory floor exit (`floor`): scene, zone, free memory and its largest
+  piece, the game's committed pages, the prefetch's bytes, zone_boost, the renderer's VMA blocks and allocations,
+  textures and mirrors. 5 s after a zone change one `tags` line counts the textures by the romfs file they came from
+  (`host/asset_tags.h`): tagged, untagged, and tagged with a file the new zone and its neighbours do not read, which is
+  what a purge at a zone change could free. Nothing is freed by it.
+- **`logs/nfp.txt`:** the amiibo calls (`docs/amiibo.md`).
+- **`bug-reports/<UTC date>_<time>_<kind>/`:** a break's report, its `log.txt` the log's last 64 KB (kept from every
+  thread, `host/hos_thread.c` hos_vlog), `report.txt` with the scene, the memory floor in use and whether
+  `longshot_env.txt` was read.
+
+**Without `longshot_env.txt`** (a title folder copied without it) the title used the PC's defaults (a 220 MiB floor,
+textures up to 2048), which ran a base PS5 out of memory. Now the base profile's safe values apply then (floor 400 MiB,
+textures 512, reserve 1800 MiB, `HOS_PS5_TEX_RESERVE_MB`), the log says the file is missing, and the report says so.
+Copy the whole title folder, `longshot_env.txt` with it.
 
 ## Frame generation
 

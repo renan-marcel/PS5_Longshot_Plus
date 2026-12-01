@@ -15,6 +15,8 @@
 #include "hos_paths.h"
 #include "game_layout.h"
 #include "options_path.h"
+#include "mods.h"
+#include "amiibo_core.h"   /* (the virtual amiibo's folder and event hooks, at start) */
 #include "hos_wide_size.h"   /* (the widescreen picture's size, shared with the Insert menu) */
 #include "../gpu/vk/vk_api.h"
 #include "../gpu/vk/oot_cheat_items.h"
@@ -496,6 +498,20 @@ static int env_line_allowed(const char *name, const char *value) {
     const int drive = ((value[0] | 0x20) >= 'a' && (value[0] | 0x20) <= 'z' && value[1] == ':');
     return !strpbrk(value, "/\\") && !drive && value[0] != '~' && strcmp(value, ".") && strcmp(value, "..");
 }
+static int env_read;   /* (longshot_env.txt was read: hos_longshot_env_read, the PS5's break report) */
+#if defined(__PROSPERO__) || defined(HOS_ENV_SAFE_TEST)
+/* (PS5) without longshot_env.txt the title runs on the compiled defaults, which are a PC's: a 220 MiB floor, textures up to
+   2048. A PS5 / PS5 Slim profile's measured values (ps5/builder/pipeline.py, base) apply then, so a title folder copied
+   without its env file does not run the console out of memory; a value set another way stays. A PS5 Pro cannot be told
+   from a base console without the file: it gets these too. */
+static void env_safe_defaults(void) {
+    static const char *const safe[][2] = {{"HOS_PS5_MEM_FLOOR_MB", "400"}, {"RX_VK_TEX_MAX_DIM", "512"},
+                                          {"RX_VK_TEX_SKIP_MB", "2"}, {"HOS_PS5_TEX_RESERVE_MB", "1800"}};
+    for (size_t i = 0; i < sizeof safe / sizeof *safe; i++) setenv(safe[i][0], safe[i][1], 0);
+    hos_log("env: longshot_env.txt not found: the PS5 profile's safe values are used (memory floor 400 MiB, textures 512); "
+            "copy the whole title folder again, longshot_env.txt with it");
+}
+#endif
 static void load_longshot_env(void) {
     char path[MAX_PATH + 32];
     const char *other = getenv("HOS_ENV_FILE");
@@ -516,7 +532,13 @@ static void load_longshot_env(void) {
         memcpy(path + n, "longshot_env.txt", 17);
     }
     FILE *f = fopen(path, "r");
-    if (!f) return;
+    if (!f) {
+#if defined(__PROSPERO__) || defined(HOS_ENV_SAFE_TEST)
+        if (!(other && *other) && !env_read) env_safe_defaults();
+#endif
+        return;
+    }
+    env_read = 1;
     /* The environment the game was started with wins over the file: a switch set for one launch (HOS_FULLSCREEN=0 in a
        shell, a script's RX_VK_PACE=1) beats the same name saved in the file. The file's own later lines still replace its
        earlier ones: the names it set are kept here (for the whole run: a second read sets them again), so they are not taken
@@ -556,6 +578,7 @@ static void load_longshot_env(void) {
     }
     fclose(f);
 }
+int hos_longshot_env_read(void) { return env_read; }   /* (host/ps5/win32_ps5.c: the break's report) */
 
 /* Switches this build no longer reads, still set (in the environment or longshot_env.txt, as older issues told players):
    one log line each, naming what took its place, so a bug report shows the switch did nothing */
@@ -640,6 +663,38 @@ void hos_oot_cct_speed(Ctx *c, uint64_t controller, int per_second) {
     speed *= percent / 100.0f;
     memcpy(&c->vreg[0][0], &speed, sizeof speed);
 }
+
+#if defined(_WIN32) || defined(__linux__) || defined(__PROSPERO__)   /* (the debug tools, and the PS5's scene poll) */
+#define OOT_GAMEDATA_SLOT 0x84c9e180ULL   /* GameDataMgr, as ReserveBancChange's readers load it */
+static uint64_t oot_singleton(Ctx *c, uint64_t slot) {
+    const uint64_t holder = recomp_load64(c, slot);
+    return holder ? recomp_load64(c, holder) : 0;
+}
+
+/* GameDataMgr's String64 getter by MurMur3 name hash: f_80cd0ea0. 1 when found. */
+static int oot_gamedata_string(Ctx *c, uint32_t hash, char *buf, size_t size) {
+    const uint64_t mgr = oot_singleton(c, OOT_GAMEDATA_SLOT);
+    A64Fn get = a64_lookup(0x80cd0ea0ULL);
+    buf[0] = 0;
+    if (!mgr || !get) return 0;
+    const Ctx saved = *c;
+    const uint64_t out = (c->x[31] - 0x40) & ~0xfULL;
+    recomp_store64_sp(c, out, 0);
+    c->x[31] = out;
+    c->x[0] = mgr, c->x[1] = out, c->x[2] = hash;
+    get(c);
+    const int found = (int)(c->x[0] & 1);
+    const uint64_t text = recomp_load64(c, out);
+    *c = saved;
+    if (!found || !text) return 0;
+    for (size_t i = 0; i + 1 < size; i++) {
+        buf[i] = (char)recomp_load8(c, text + i);
+        buf[i + 1] = 0;
+        if (!buf[i]) break;
+    }
+    return 1;
+}
+#endif
 
 #if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
 /* OneShotAddOrRemovePouchContent (f_828d4a70) for one pouch content by actor name: delta > 0 adds, < 0 removes.
@@ -759,6 +814,10 @@ static void oot_inventory_refresh(Ctx *c, int64_t now) {
                      oot_gamedata_bool(c, 0xcea220d3u, &child) ? (child ? "child" : "adult") : "age not known");
             if (strcmp(line, logged)) hos_log("map: %s", line), snprintf(logged, sizeof logged, "%s", line);
             oot_first_night_fix(c, map);
+#ifdef __PROSPERO__
+            void asset_prefetch_scene(const char *scene);
+            asset_prefetch_scene(map);   /* (host/ps5/asset_prefetch.c: what the next scenes will read, ahead) */
+#endif
         }
     }
     if (!probed && oot_pouch_count(c, "Item_DekuSeed") >= 0) {
@@ -956,14 +1015,8 @@ static const OotDestination oot_destinations[] = {   /* (generated: work/oot-tel
 };
 #define OOT_AGE_ACTION 999   /* (the Cheats page's Age row) */
 #define OOT_TELEPORT_ACTION 1000   /* (pouch edits use 200 to 348) */
-#define OOT_GAMEDATA_SLOT 0x84c9e180ULL   /* GameDataMgr, as ReserveBancChange's readers load it */
 #define OOT_EVENTMGR_SLOT 0x84c9e090ULL   /* EventMgr, as SeqOneShotRequestEvent loads it */
 #define OOT_EVENT_ARG_SIZE 0x1b20ULL      /* EventRequestArg: SeqOneShotRequestEvent reserves this much stack */
-
-static uint64_t oot_singleton(Ctx *c, uint64_t slot) {
-    const uint64_t holder = recomp_load64(c, slot);
-    return holder ? recomp_load64(c, holder) : 0;
-}
 
 /* GameDataMgr getters by MurMur3 name hash: f_8022d9c0 (bool) and f_80cd0ea0 (String64). 1 when found. */
 static int oot_gamedata_bool(Ctx *c, uint32_t hash, int *value) {
@@ -982,28 +1035,6 @@ static int oot_gamedata_bool(Ctx *c, uint32_t hash, int *value) {
     return found;
 }
 
-static int oot_gamedata_string(Ctx *c, uint32_t hash, char *buf, size_t size) {
-    const uint64_t mgr = oot_singleton(c, OOT_GAMEDATA_SLOT);
-    A64Fn get = a64_lookup(0x80cd0ea0ULL);
-    buf[0] = 0;
-    if (!mgr || !get) return 0;
-    const Ctx saved = *c;
-    const uint64_t out = (c->x[31] - 0x40) & ~0xfULL;
-    recomp_store64_sp(c, out, 0);
-    c->x[31] = out;
-    c->x[0] = mgr, c->x[1] = out, c->x[2] = hash;
-    get(c);
-    const int found = (int)(c->x[0] & 1);
-    const uint64_t text = recomp_load64(c, out);
-    *c = saved;
-    if (!found || !text) return 0;
-    for (size_t i = 0; i + 1 < size; i++) {
-        buf[i] = (char)recomp_load8(c, text + i);
-        buf[i + 1] = 0;
-        if (!buf[i]) break;
-    }
-    return 1;
-}
 
 /* One argument of an EventRequestArg: the array of 200-byte entries at arg+8, capacity arg+0, count arg+16.
    Entry: +0 type (1 string pointer, 4 bool), +8 name buffer, +16 its capacity, +152 the value. As
@@ -1667,6 +1698,29 @@ int hos_oot_opening(Ctx *c, int mode) {
     return 0;
 }
 
+#ifdef __PROSPERO__
+#include "scene_poll.h"
+#include <time.h>
+/* (PS5) the scene the game is in, for the prefetch, the zone and a break's report (host/ps5/asset_prefetch.c): read from
+   GameDataMgr's Sequence_CurrentBanc at most every 500 ms on the player's update, as the debug tools read it on the PC.
+   One thread at a time; the others go on. */
+static void hos_ps5_scene_poll(Ctx *c) {
+    static ScenePoll poll = SCENE_POLL_INIT;
+    static int busy;
+    if (__atomic_exchange_n(&busy, 1, __ATOMIC_ACQUIRE)) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t now_ms = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    char map[128];
+    if (scene_poll_due(&poll, now_ms) && oot_gamedata_string(c, 0x1d6189dau, map, sizeof map) &&   /* Sequence_CurrentBanc */
+        scene_poll_changed(&poll, map)) {
+        void asset_prefetch_scene(const char *scene);
+        asset_prefetch_scene(map);
+        hos_log("map: %s", map);
+    }
+    __atomic_store_n(&busy, 0, __ATOMIC_RELEASE);
+}
+#endif
 void hos_oot_lift_player(Ctx *c, uint64_t actor) {
 #if defined(_WIN32) || defined(__linux__)   /* (the debug tools: host/posix has what they call) */
     flight_pose_actor = 0;
@@ -1685,7 +1739,11 @@ void hos_oot_lift_player(Ctx *c, uint64_t actor) {
     hos_oot_state_tap(actor);
     ReleaseSRWLockExclusive(&cheats_lock);
 #else
+#ifdef __PROSPERO__
+    hos_ps5_scene_poll(c);
+#else
     (void)c;
+#endif
     (void)actor;
 #endif
 }
@@ -2030,13 +2088,34 @@ static int game_main(int argc, char **argv) {
                 image = beside_image;
                 if (!hos_romfs_dir) hos_romfs_dir = beside_romfs;
 #ifdef __PROSPERO__
-                /* (PS5) the title folder (/app0) holds image.bin and the saves; the romfs is read in place from the game's
-                   .nup (hos_ps5_nup: HOS_PS5_NUP, else the package an emulator there reads), and from a romfs/ folder
-                   beside image.bin only when there is no package */
+                /* (PS5) the title folder (/app0) holds image.bin, the saves and the game's data, which the builder takes
+                   from the .nup (ps5/builder/game_data.py): packs in Data/ with their index Data.idx (host/ps5/pak_romfs.c,
+                   docs/ps5-data-packs.md), or the romfs as plain files in Data/. Every game file is read from there; the
+                   .nup is never opened. A romfs/ folder there is taken when there is neither */
                 if (hos_romfs_dir == beside_romfs) {
-                    int nup_romfs_open(const char *package);
-                    const char *hos_ps5_nup(void);
-                    if (nup_romfs_open(hos_ps5_nup())) hos_romfs_dir = "/nup/romfs";
+                    static char beside_data[MAX_PATH], beside_mark[MAX_PATH], beside_index[MAX_PATH];
+                    snprintf(beside_data, MAX_PATH, "%s" SEP_S "Data", dir);
+                    snprintf(beside_mark, MAX_PATH, "%s" SEP_S "longshot_data.txt", dir);
+                    snprintf(beside_index, MAX_PATH, "%s" SEP_S "Data.idx", dir);
+                    const DWORD data_at = GetFileAttributesA(beside_data), romfs_at = GetFileAttributesA(beside_romfs);
+                    int pak_romfs_open(const char *index_path, const char *packs_dir);
+                    const char *pak_romfs_error(void);
+                    if (GetFileAttributesA(beside_index) != INVALID_FILE_ATTRIBUTES && pak_romfs_open(beside_index, beside_data)) {
+                        hos_romfs_dir = "/pak/romfs";   /* (PAK_ROMFS_ROOT) */
+                        void asset_prefetch_init(const char *title_dir);
+                        asset_prefetch_init(dir);   /* (Data.deps beside: reading ahead, docs/ps5-asset-prefetch.md) */
+                    } else if (GetFileAttributesA(beside_index) != INVALID_FILE_ATTRIBUTES) {
+                        fprintf(stderr, "[ps5] game data: the packs cannot be read: %s\n", pak_romfs_error());
+                    } else if (data_at != INVALID_FILE_ATTRIBUTES && (data_at & FILE_ATTRIBUTE_DIRECTORY)) {
+                        hos_romfs_dir = beside_data;
+                        if (GetFileAttributesA(beside_mark) == INVALID_FILE_ATTRIBUTES)
+                            fprintf(stderr, "[ps5] game data: %s has no longshot_data.txt beside it: it may be incomplete (a copy "
+                                    "that did not finish); copy the title folder again if files are missing\n", beside_data);
+                    } else if (romfs_at == INVALID_FILE_ATTRIBUTES || !(romfs_at & FILE_ATTRIBUTE_DIRECTORY)) {
+                        fprintf(stderr, "[ps5] game data: no %s: build the title folder again with the builder, which puts "
+                                "the game's data there, and copy all of it to the console\n", beside_data);
+                    }
+                    fprintf(stderr, "[ps5] game data: %s\n", hos_romfs_dir);
                 }
                 if (!hos_user_dir) hos_user_dir = beside_user;
 #elif !defined(_WIN32)
@@ -2059,7 +2138,18 @@ static int game_main(int argc, char **argv) {
     }
     if (!hos_user_dir) hos_user_dir = "user";
     CreateDirectoryA(hos_user_dir, NULL);
-    hos_options_carry();   /* (a game folder's settings from before into the user folder, once: host/options_path.c) */
+    {   /* (the virtual amiibo: its application areas in <user>/amiibo, which the core makes when it first writes one (the user
+           folder is made just above); the game's nn::nfp calls and their events in host/nn_nfp.c) */
+        void hos_nfp_signal(int ev), hos_nfp_clear(int ev), hos_nfp_random(uint8_t *out, size_t n);
+        char amiibo_dir[MAX_PATH];
+        if (snprintf(amiibo_dir, sizeof amiibo_dir, "%s" SEP_S "amiibo", hos_user_dir) < (int)sizeof amiibo_dir)
+            amiibo_set_dir(amiibo_dir);
+        amiibo_set_hooks(hos_nfp_signal, hos_nfp_clear, hos_nfp_random);
+    }
+    hos_options_carry();  /* (a game folder's settings from before into the user folder, once: host/options_path.c) */
+    /* (the Amiibo tab's switches and figure, from the options file, before the game's NfpMgr can ask: the menu sends its
+       own only once it first ticks) */
+    amiibo_load_options(hos_options_file());
     if (!reserve_guest()) {
         fprintf(stderr, "cannot reserve the guest window\n");
         return 1;
@@ -2157,8 +2247,7 @@ static int game_main(int argc, char **argv) {
 #ifndef A64_MEM_ZERO
     memory_notice();
 #endif
-    void hos_mods_init(const char *image_path);
-    hos_mods_init(image);   /* mods.c: <exe folder>\mods (RomFS files) */
+    hos_mods_init(image);   /* (preferences before building the RomFS index) */
 
     Ctx *c = hos_boot_main_thread(hos_main_stack_size);
     uint64_t sp = c->x[31];

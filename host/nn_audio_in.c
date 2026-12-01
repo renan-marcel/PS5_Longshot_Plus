@@ -20,6 +20,7 @@
    frames and level). */
 #include "hos.h"
 #include "hos_sdl.h"
+#include "ps5/ps5_mic_core.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +32,7 @@
 
 #define MIC_MAGIC 0x4D494349u   /* "MICI": the high word of our handle in the game's InputStreamType */
 #define MAX_STREAMS 4
+#define MAX_SOURCES (MAX_STREAMS + 1)
 #define MAX_DEVICES 64
 #define QUIET_NS 2000000000LL   /* a microphone that gives nothing this long is taken as gone */
 #define RETRY_NS 3000000000LL   /* a chosen microphone that is not there: tried again after this, */
@@ -68,7 +70,11 @@ typedef struct {
 } InStream;
 
 static InStream streams[MAX_STREAMS];
-static Source sources[MAX_STREAMS];
+static Source sources[MAX_SOURCES];
+static int preview_active;
+static int preview_source = -1;
+static float preview_level;
+static int64_t preview_last_sample_ns;
 static SRWLOCK lock = SRWLOCK_INIT;        /* the streams and the sources (the game's threads) */
 static SRWLOCK list_lock = SRWLOCK_INIT;   /* the device list (the menu's thread too): never held while listing them */
 static uint32_t dev_ids[MAX_DEVICES];
@@ -244,37 +250,57 @@ static void pump(Source *src) {
         if (!find_device(src, &id)) lost(src, now, "was unplugged");
     }
     if (src->mic) {
-        int most = 0;   /* (the largest stream's capacity: more than that backlog is dropped before it reaches them) */
-        for (int i = 0; i < MAX_STREAMS; i++)
-            if (streams[i].used && streams[i].started && &sources[streams[i].source] == src) {
-                const int bytes = streams[i].capacity * streams[i].frame_bytes;
-                if (bytes > most) most = bytes;
-            }
-        uint8_t buf[4096];
-        const int chunk = (int)sizeof buf - (int)sizeof buf % src->frame_bytes;
-        int heard = 0, avail = hos_sdl_mic_available(src->mic);
-        for (int drop = avail - most; drop > 0;) {   /* (the game stopped reading a while) */
-            const int got = hos_sdl_mic_read(src->mic, buf, drop < chunk ? drop - drop % src->frame_bytes : chunk);
-            if (got <= 0) break;
-            drop -= got, avail -= got, heard = 1;
-        }
-        while (avail > 0) {
-            const int got = hos_sdl_mic_read(src->mic, buf, avail < chunk ? avail - avail % src->frame_bytes : chunk);
-            if (got <= 0) break;
-            push_all(src, buf, got), heard = 1;
-            avail -= got;
-        }
-        if (heard) {
+        const int st = hos_sdl_mic_status(src->mic);
+        if (st < 0) {
+            if (src->standin) close_mic(src, now);
+            else lost(src, now, "disconnected");
+        } else if (st == 0) {
             src->heard_ns = now;
-            if (src->failures && !src->standin) {   /* (the wanted one gives sound again: the waits start over) */
-                hos_log("audio in: %s is back", wanted(src));
-                src->failures = 0, src->retry_wait = RETRY_NS;
+            if ((int)(src - sources) == preview_source) preview_level = 0.0f;
+        } else {
+            int most = 0;   /* (the largest stream's capacity: more than that backlog is dropped before it reaches them) */
+            for (int i = 0; i < MAX_STREAMS; i++)
+                if (streams[i].used && streams[i].started && &sources[streams[i].source] == src) {
+                    const int bytes = streams[i].capacity * streams[i].frame_bytes;
+                    if (bytes > most) most = bytes;
+                }
+            if (most == 0 && preview_active && (int)(src - sources) == preview_source)
+                most = 48000 * src->frame_bytes;
+            uint8_t buf[4096];
+            const int chunk = (int)sizeof buf - (int)sizeof buf % src->frame_bytes;
+            int heard = 0, avail = hos_sdl_mic_available(src->mic);
+            for (int drop = avail - most; drop > 0;) {   /* (the game stopped reading a while) */
+                const int got = hos_sdl_mic_read(src->mic, buf, drop < chunk ? drop - drop % src->frame_bytes : chunk);
+                if (got <= 0) break;
+                drop -= got, avail -= got, heard = 1;
             }
-        } else if (now - src->heard_ns > QUIET_NS) {   /* (pulled out, or its driver stopped) */
-            if (src->standin) close_mic(src, now);   /* (the stand-in gone quiet too: silence until the next try) */
-            else lost(src, now, "stopped sending");
+            while (avail > 0) {
+                const int got = hos_sdl_mic_read(src->mic, buf, avail < chunk ? avail - avail % src->frame_bytes : chunk);
+                if (got <= 0) break;
+                push_all(src, buf, got), heard = 1;
+                if ((int)(src - sources) == preview_source && src->format == FMT_PCM16 && src->channels == 1 && got >= 2) {
+                    const float target = ps5_mic_rms_level((const int16_t *)buf, (size_t)(got / 2));
+                    preview_level = ps5_mic_smooth_level(preview_level, target);
+                    preview_last_sample_ns = now;
+                }
+                avail -= got;
+            }
+            if (heard) {
+                src->heard_ns = now;
+                if (src->failures && !src->standin) {   /* (the wanted one gives sound again: the waits start over) */
+                    hos_log("audio in: %s is back", wanted(src));
+                    src->failures = 0, src->retry_wait = RETRY_NS;
+                }
+            } else {
+                if ((int)(src - sources) == preview_source && (now - preview_last_sample_ns) > 150000000LL)
+                    preview_level = ps5_mic_smooth_level(preview_level, 0.0f);
+                if (now - src->heard_ns > QUIET_NS) {   /* (pulled out, or its driver stopped) */
+                    if (src->standin) close_mic(src, now);   /* (the stand-in gone quiet too: silence until the next try) */
+                    else lost(src, now, "stopped sending");
+                }
+            }
+            return;
         }
-        return;
     }
     const int64_t since = now - src->silence_from_ns;   /* (in seconds and the rest: no overflow however long) */
     int64_t due = since / 1000000000LL * src->rate + since % 1000000000LL * src->rate / 1000000000LL - src->silence_made;
@@ -287,7 +313,7 @@ static void pump(Source *src) {
     if (due > 0) push_all(src, NULL, (int)due * src->frame_bytes);
 }
 static void pump_all(void) {
-    for (int i = 0; i < MAX_STREAMS; i++)
+    for (int i = 0; i < MAX_SOURCES; i++)
         if (sources[i].used) {
             choose(&sources[i]);
             pump(&sources[i]);
@@ -304,7 +330,7 @@ static InStream *stream_of(uint64_t obj) {
 }
 static void attach(InStream *s) {   /* (the source of its format, made when there is none) */
     int free_at = -1;
-    for (int i = 0; i < MAX_STREAMS; i++) {
+    for (int i = 0; i < MAX_SOURCES; i++) {
         const Source *src = &sources[i];
         if (src->used && src->format == s->format && src->channels == s->channels && src->rate == s->rate) {
             s->source = i, sources[i].users++;
@@ -505,4 +531,75 @@ HLE(_ZN2nn5audio18GetInputStreamGainEPKNS0_15InputStreamTypeE) {
     const float one = 1.0f;
     c->vreg[0][0] = c->vreg[0][1] = 0;
     memcpy(&c->vreg[0][0], &one, 4);
+}
+
+void hos_mic_preview(int active) {
+    AcquireSRWLockExclusive(&lock);
+    if (active && !preview_active) {
+        int idx = -1, free_at = -1;
+        for (int i = 0; i < MAX_SOURCES; i++) {
+            const Source *src = &sources[i];
+            if (src->used && src->format == FMT_PCM16 && src->channels == 1 && src->rate == 48000) {
+                idx = i;
+                break;
+            }
+            if (!src->used && free_at < 0) free_at = i;
+        }
+        if (idx < 0 && free_at >= 0) {
+            idx = free_at;
+            Source *src = &sources[idx];
+            memset(src, 0, sizeof *src);
+            src->used = 1, src->silence_from_ns = hos_now_ns(), src->retry_wait = RETRY_NS;
+            src->format = FMT_PCM16, src->channels = 1, src->rate = 48000, src->frame_bytes = 2;
+        }
+        if (idx >= 0) {
+            sources[idx].users++;
+            preview_source = idx;
+            preview_active = 1;
+            preview_level = 0.0f;
+            preview_last_sample_ns = hos_now_ns();
+            choose(&sources[idx]);
+        }
+    } else if (!active && preview_active) {
+        preview_active = 0;
+        preview_level = 0.0f;
+        if (preview_source >= 0 && preview_source < MAX_SOURCES) {
+            Source *src = &sources[preview_source];
+            if (--src->users <= 0) {
+                close_mic(src, hos_now_ns());
+                memset(src, 0, sizeof *src);
+            }
+        }
+        preview_source = -1;
+    }
+    ReleaseSRWLockExclusive(&lock);
+}
+
+int hos_mic_level(float *out_level, int *out_state) {
+    AcquireSRWLockExclusive(&lock);
+    int state = 0;
+    float level = 0.0f;
+    if (preview_active && preview_source >= 0 && preview_source < MAX_SOURCES) {
+        Source *src = &sources[preview_source];
+        choose(src);
+        pump(src);
+        if (src->mode <= 0) {
+            state = 0;
+            preview_level = 0.0f;
+        } else if (!src->mic || hos_sdl_mic_status(src->mic) <= 0) {
+            state = 2;
+            preview_level = 0.0f;
+        } else {
+            state = 1;
+            level = preview_level;
+        }
+    } else {
+        AcquireSRWLockShared(&list_lock);
+        state = sel_mode <= 0 ? 0 : 2;
+        ReleaseSRWLockShared(&list_lock);
+    }
+    if (out_level) *out_level = level;
+    if (out_state) *out_state = state;
+    ReleaseSRWLockExclusive(&lock);
+    return state;
 }

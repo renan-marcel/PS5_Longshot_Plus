@@ -1,4 +1,5 @@
 #include "zone_boost.h"
+#include "zone_scratch.h"
 // Draws and dispatches: a program's pipeline layout (its stages' descriptors in Eden's order, as the SPIR-V back end
 // numbered them, one push-descriptor set when they fit), graphics pipelines (whatever Vulkan 1.3 and
 // VK_EXT_extended_dynamic_state3 take as dynamic state is dynamic; the rest is the key), each draw's descriptors
@@ -62,6 +63,7 @@
 #include "vk_texture.h"
 #include "movie_upscale_policy.h"
 #include "skip_code.h"
+#include "gpu_skip.h"
 #include "driver_faults.h"
 #include "fallback_size_policy.h"
 #include "translate_wait.h"
@@ -348,6 +350,78 @@ bool stats_prog_wanted(uint64_t key) {
     return std::find(want.begin(), want.end(), key) != want.end();
 }
 bool stats_frame_now();   // (below: the frame being measured is the current one)
+#ifdef __PROSPERO__
+extern "C" const char* hos_ps5_trace_path(void);       // (host/ps5/win32_ps5.c: logs/crash_trace.txt)
+extern "C" void hos_ps5_trace_note(const char* line);   // (a [PS5-PROBE] line into it, synchronously)
+#endif
+/// (longshot) The shader probe's programs: RX_VK_PROBE_PROG=<key>,... and, on the PS5, the program the GPU last stopped on in
+/// an earlier run (logs/crash_trace.txt: gpu_skip.h last_freeze), so a freeze that comes back is caught with its values
+bool probe_wanted(uint64_t key) {
+    // (the Debug tab's Shader probe row, off by default: off, nothing is watched, RX_VK_PROBE_PROG's programs neither, and the
+    // crash trace is not read; it applies at once)
+    if (!opts.shader_probe) return false;
+    static const std::vector<uint64_t> want = [] {
+        std::vector<uint64_t> v;
+        for (const char* q = getenv("RX_VK_PROBE_PROG"); q && *q;) {
+            char* end;
+            const uint64_t k = strtoull(q, &end, 16);
+            if (end == q) break;
+            v.push_back(k);
+            q = *end ? end + 1 : end;
+        }
+#ifdef __PROSPERO__
+        if (FILE* f = fopen(hos_ps5_trace_path(), "rb")) {
+            std::string text;
+            char buf[4096];
+            for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0 && text.size() < (4u << 20);) text.append(buf, n);
+            fclose(f);
+            const gpu_skip::Freeze last = gpu_skip::last_freeze(text);
+            if (last.found && std::find(v.begin(), v.end(), last.key) == v.end()) {
+                v.push_back(last.key);
+                logf("vk: probe: %s program %016llx, the one the GPU last stopped on (logs/crash_trace.txt), is watched",
+                     last.compute ? "compute" : "graphics", (unsigned long long)last.key);
+            }
+        }
+#endif
+        return v;
+    }();
+    return !want.empty() && std::find(want.begin(), want.end(), key) != want.end();
+}
+/// (longshot) What a watched dispatch is given: its grid, the driver bank c0 and each of the game's constant buffers its program
+/// reads, as far as it reads them (Shader::Info constant_buffer_used_sizes; a bank's first KB at most). Every one is kept for
+/// the PS5's watchdog to write when the GPU stops presenting (zone_boost.h zone_probe_publish, host/ps5/win32_ps5.c); the first
+/// two of a run are written at once, as [PS5-PROBE] lines in logs/crash_trace.txt (elsewhere: the log)
+void probe_dispatch(const NvnState& s, const Program& p, bool indirect) {
+    if (p.stages.empty()) return;
+    const Stage& st = p.stages[0];
+    char line[ZONE_PROBE_LINE];
+    int n = snprintf(line, sizeof line, "dispatch %016llx present=%lld grid=%u,%u,%u%s", (unsigned long long)p.key,
+                     (long long)__atomic_load_n(&g_last_present_seen, __ATOMIC_RELAXED), s.grid[0], s.grid[1], s.grid[2],
+                     indirect ? " (indirect)" : "");
+    const auto room = [&] { return n > 0 && n < (int)sizeof line - 24; };
+    const uint32_t c0 = std::min<uint32_t>(st.info.constant_buffer_used_sizes[0], 0x100);
+    if (c0 && room()) n += snprintf(line + n, sizeof line - n, " c0:");
+    for (uint32_t off = 0; off < c0 && room(); off += 4)
+        n += snprintf(line + n, sizeof line - n, " %08x", driver_bank_word(s, 0, st.nvn_stage, off));
+    for (uint32_t i = 3; i < Shader::Info::MAX_CBUFS && room(); i++) {
+        const uint32_t used = std::min<uint32_t>(st.info.constant_buffer_used_sizes[i], 0x400);
+        if (!used || st.nvn_stage < 0 || st.nvn_stage >= kNvnStages || i - 3 >= 16) continue;
+        const nvn_p_bind_buf& u = s.ubo[st.nvn_stage][i - 3];
+        n += snprintf(line + n, sizeof line - n, " c%u@%llx/%llu:", i, (unsigned long long)u.addr, (unsigned long long)u.size);
+        for (uint32_t off = 0; off < used && room(); off += 4)
+            n += snprintf(line + n, sizeof line - n, " %08x", stage_cbuf_word(s, st, i, off));
+    }
+    if (!room() && n > 0) snprintf(line + std::min<int>(n, (int)sizeof line - 24), 24, " (cut)");
+    zone_probe_publish(line);
+    static std::atomic<int> noted{0};
+    if (noted.fetch_add(1, std::memory_order_relaxed) < 2) {
+#ifdef __PROSPERO__
+        hos_ps5_trace_note(line);
+#else
+        logf("vk: probe: %s", line);
+#endif
+    }
+}
 /// (EvilOOT) RX_VK_SKIP_FILE=<file>: the draws of the programs listed in it (hex keys, comma or newline separated) left out,
 /// the file read again whenever it changes (checked every 300 ms): a bisection in one run, from the scene being looked at
 bool skip_live(uint64_t key) {
@@ -7504,6 +7578,13 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         }
     }
     if (cp->key == 0x02ff9920c2571cc2ULL) wheel_drawn_at.store(presents_now, std::memory_order_relaxed);
+    __atomic_store_n(&g_last_present_seen, presents_now, __ATOMIC_RELAXED);
+    if (skip_live(cp->key)) return;   // (EvilOOT, RX_VK_SKIP_FILE)
+    if (gpu_skip::contains(cp->key)) {   // (longshot: left out from the Debug tab's GPU freeze shader row, gpu_skip.h)
+        static std::atomic<int> told{0};
+        if (told++ < 8) logf("vk: draws of program %016llx left out (the Debug tab's skipped shaders)", (unsigned long long)cp->key);
+        return;
+    }
     __atomic_store_n(&g_last_draw_key, cp->key & ~(1ULL << 63), __ATOMIC_RELAXED);
     __atomic_store_n(&g_last_gfx_key, cp->key & ~(1ULL << 63), __ATOMIC_RELAXED);
     uint64_t gfx_s0 = 0ULL, gfx_s1 = 0ULL;
@@ -7527,8 +7608,6 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     __atomic_store_n(&g_last_stage1_key, gfx_s1, __ATOMIC_RELAXED);
     __atomic_store_n(&g_last_gfx_stage0, gfx_s0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_last_gfx_stage1, gfx_s1, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_present_seen, presents_now, __ATOMIC_RELAXED);
-    if (skip_live(cp->key)) return;   // (EvilOOT, RX_VK_SKIP_FILE)
     {   // (longshot, RX_VK_SKIP_PROG=<key prefix,...>: draws too, their native code keys logged once; =-: none)
         // (OoT's 53509044401d78d2, by default only while its targets have no view: 128 draws, once while an area loads, that render
         // the slices of two 64^3 BC4 noise volumes through raw RGBA16UI views. Those views were not made (no attachment usage) and
@@ -8207,9 +8286,12 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (d.indirect || d.count < 4) SKIP_HERE();
         if (d.count > (1 << 24)) SKIP_HERE();   // (longshot: 4M quads at most; the game's count sized host vectors of up to 16 GB)
         const uint32_t quads = (uint32_t)d.count / 4, unit = d.itype == 0 ? 1 : d.itype == 1 ? 2 : 4;
-        std::vector<uint32_t> src(d.indexed ? (size_t)quads * 4 : 0);
+        ZoneScratchScope quad_scope;
+        ScratchBuf<uint32_t> src;
         if (d.indexed) {
-            std::vector<uint8_t> raw((size_t)quads * 4 * unit);
+            src.resize(quad_scope, (size_t)quads * 4);
+            ScratchBuf<uint8_t> raw;
+            raw.resize(quad_scope, (size_t)quads * 4 * unit);
             if (!memory_read_as_submitted(d.ibuf, raw.data(), raw.size())) SKIP_HERE();
             for (size_t i = 0; i < src.size(); i++) {
                 uint32_t v = 0;
@@ -10334,10 +10416,6 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     const uint8_t types[8]{};
     ProgramUse use(s.prog, s.has_prog, true);   // (the program's first dispatch, for the census: vk_programs.h)
     const Program* cp = program_for(s, ProgramKind::Compute, types);
-    if (cp) {
-        __atomic_store_n(&g_last_draw_key, cp->key | (1ULL << 63), __ATOMIC_RELAXED);
-        __atomic_store_n(&g_last_cs_key, cp->key & ~(1ULL << 63), __ATOMIC_RELAXED);
-    }
     if (use.on) use.program(cp, cp && cp->ready.load(std::memory_order_acquire));
     dclock.t_prog = slow_dispatch_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // (a program still being translated is waited for, as a draw's is: a dispatch left out is work never done again.
@@ -10420,6 +10498,13 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     if ((!cp || cp->failed || slow_network) && upscale_stub(cmd, s, compute_code_key(s))) return void(st_dispatches++);
     if (slow_network) SKIP_HERE();   // (an earlier pass of the network: the stub is its last pass)
     if (!cp || !cp->ready.load(std::memory_order_acquire) || cp->failed) SKIP_HERE();
+    if (gpu_skip::contains(cp->key)) {   // (longshot: left out from the Debug tab's GPU freeze shader row, gpu_skip.h)
+        static std::atomic<int> told{0};
+        if (told++ < 8) logf("vk: dispatches of program %016llx left out (the Debug tab's skipped shaders)", (unsigned long long)cp->key);
+        return;
+    }
+    __atomic_store_n(&g_last_draw_key, cp->key | (1ULL << 63), __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_cs_key, cp->key & ~(1ULL << 63), __ATOMIC_RELAXED);
     {   // (longshot, RX_VK_SKIP_PROG=<key prefix,...>: those programs' dispatches left out, for diagnosis)
         static const char* skip = getenv("RX_VK_SKIP_PROG");
         if (skip) {
@@ -10464,6 +10549,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         }
     }
     dclock.key = cp->key;
+    if (probe_wanted(cp->key)) probe_dispatch(s, *cp, indirect != 0);   // (longshot: RX_VK_PROBE_PROG, the last freeze's program)
     texture_watch_prog(cp->key);
     {   // (longshot, RX_VK_LOG_PUSH=<key prefix>: once, that program's push constants and the c0 words it reads)
         static const char* want = getenv("RX_VK_LOG_PUSH");

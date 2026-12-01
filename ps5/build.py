@@ -45,6 +45,7 @@ OUT = os.path.join(ROOT, "work", "ps5")
 HOST, POSIX, PS5 = (os.path.join(ROOT, "host", d) for d in ("", "posix", "ps5"))
 VK = os.path.join(ROOT, "gpu", "vk")
 OPUS = os.path.join(ROOT, "third_party", "opus")
+ZLIB = os.path.join(ROOT, "third_party", "zlib")
 LSFG = os.path.join(ROOT, "third_party", "lsfg")
 # PS5_MihawkGen (github.com/mihawk-99/PS5_MihawkGen, GPL-3.0-or-later), checked out beside this repository: its generator
 # (framegen/src) is compiled in and its trained network goes beside the game, as PS5_RetroArch's build has them. Absent:
@@ -102,10 +103,12 @@ def jobs_for(rt64, gen_dir):
     out += [(s, os.path.join(OUT, "obj", "game_" + os.path.basename(s)[:-2] + ".o"), game_fl, game_digest) for s in game]
 
     # the runtime: host/ as Linux builds it, without SDL's loader (host/ps5/hos_sdl_ps5.c) and the Linux-only files
-    host_digest = tree_digest(HOST, rt64, GEN) + tree_digest(os.path.join(VK), ext=("vk_api.h", "dlss_math.h"))
-    host_fl = COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-I" + HOST, "-I" + rt64, "-I" + GEN, "-O2", "-mcx16", "-DA64_POLLING",
+    host_digest = tree_digest(HOST, rt64, GEN) + tree_digest(os.path.join(VK), ext=("vk_api.h", "dlss_math.h")) + \
+        tree_digest(os.path.join(ROOT, "libs", "mem_arena", "include")) + tree_digest(ZLIB)
+    host_fl = COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-I" + HOST, "-I" + rt64, "-I" + GEN,
+                        "-I" + os.path.join(ROOT, "libs", "mem_arena", "include"), "-O2", "-mcx16", "-DA64_POLLING",
                         "-DA64_WRITE_TRACK", "-I" + os.path.join(OPUS, "include"), "-I" + os.path.join(FFMPEG, "include"),
-                        "-I" + os.path.join(DEPS, "zstd", "include"),
+                        "-I" + os.path.join(DEPS, "zstd", "include"), "-I" + ZLIB,
                         "-I" + os.path.join(pkg("vulkanheaders", "v1.4.345"), "include"),
                         "-Werror=implicit-function-declaration"]
     skip = {"display.c", "mf_av1.c", "rx_nowgpu.c", "pgo_rt.c", "hos_sdl.c", "mingw_msvc_shims.c", "msvc_oldnames.c", "dav1d_av1.c"}
@@ -125,6 +128,11 @@ def jobs_for(rt64, gen_dir):
         out.append((os.path.join(OPUS, rel), os.path.join(OUT, "obj", "opus_" + rel.replace("/", "_")[:-2] + ".o"), ofl,
                     "opus-1.5.2"))
 
+    # (zlib: host/mod_zip.c inflates a .zip mod package's Deflate entries with it. Its objects are not compiled here: RADV's
+    # archive carries Mesa's own zlib and is linked --whole-archive (PS5_Vulkan tools/radv-link.sh), so a second copy is a
+    # duplicate symbol. The runtime includes third_party/zlib's zlib.h (-I ZLIB above) and links against RADV's, as the
+    # fonts read with the console's zstd and not third_party/zstd)
+
     # the Vulkan back end, Eden's recompiler and sirit, as nx2/build.py's vk_sources (C++20 with exceptions: Eden throws)
     import build as upstream   # (nx2/build.py: the source list, kept in one place)
     spirv = pkg("spirv-headers", "vulkan-sdk-1.4.341.0")
@@ -139,12 +147,14 @@ def jobs_for(rt64, gen_dir):
                     "-I" + os.path.join(spirv, "include"), "-I" + os.path.join(spirv, "include", "spirv", "unified1"),
                     "-I" + os.path.join(pkg("vulkanheaders", "v1.4.345"), "include"), "-I" + VK, "-I" + gen_dir,
                     "-I" + os.path.join(pkg("vulkanmemoryallocator", "v3.3.0"), "include"),
+                    "-I" + os.path.join(ROOT, "libs", "mem_arena", "include"),
                     # (zstd.h: the console's zstd, as the fonts and the runtime read with, not third_party/zbic's second copy)
                     "-I" + os.path.join(DEPS, "zstd", "include")]
     # (the stamp nx2/build.py compiles in: nx2/translator_files.py names the files it is made of)
     shader_stamp = "-DLONGSHOT_SHADER_STAMP=0x%sull" % translator_files.stamp(VK)
     lib_digest = tree_digest(os.path.join(VK, "eden"), os.path.join(VK, "sirit"), os.path.join(VK, "compat"))
     vk_digest = tree_digest(VK, os.path.join(ROOT, "gpu", "compat"), os.path.join(ROOT, "gpu", "render"), POSIX, PS5,
+                            os.path.join(ROOT, "libs", "mem_arena", "include"),
                             os.path.join(ROOT, "gpu", "third_party", "suyu", "video_core", "textures"))
     # Dear ImGui (the menu and the overlays: vk_imgui.cpp, vk_menu.cpp), as nx2/build.py compiles it; the game's font files
     # are zstd frames, read with the console's zstd (ps5/tools/build-zstd.sh), not third_party/zstd's second copy
@@ -188,6 +198,18 @@ def jobs_for(rt64, gen_dir):
     # Native Vulkan AMD FSR 4.1.2 static compute-replay backend (gpu/vk/fsr4/fsr411.cpp, GPL-2.0-or-later)
     out.append((os.path.join(VK, "fsr4", "fsr411.cpp"), os.path.join(OUT, "obj", "fsr4_fsr411.o"),
                 vfl + ["-include", os.path.join(VK, "vk_loader.h"), "-I" + os.path.join(VK, "fsr4")], vk_digest))
+    # mem_arena PS5 backend (libs/mem_arena/src/os_mem_ps5.cpp) for LONGSHOT_ZONE_SCRATCH_ARENA
+    mem_arena_inc = os.path.join(ROOT, "libs", "mem_arena", "include")
+    mem_arena_oa = os.path.join(ROOT, "libs", "mem_arena", "third_party", "offset_allocator")
+    mem_arena_fl = COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-std=c++20", "-O2", "-DNDEBUG",
+                             "-I" + mem_arena_inc, "-I" + mem_arena_oa]
+    mem_arena_digest = tree_digest(mem_arena_inc) + tree_digest(mem_arena_oa)
+    out.append((os.path.join(ROOT, "libs", "mem_arena", "src", "os_mem_ps5.cpp"),
+                os.path.join(OUT, "obj", "mem_arena_os_mem_ps5.o"), mem_arena_fl, mem_arena_digest))
+    out.append((os.path.join(ROOT, "libs", "mem_arena", "src", "ps5_dm_pool.cpp"),
+                os.path.join(OUT, "obj", "mem_arena_ps5_dm_pool.o"), mem_arena_fl, mem_arena_digest))
+    out.append((os.path.join(mem_arena_oa, "offsetAllocator.cpp"),
+                os.path.join(OUT, "obj", "mem_arena_offset_allocator.o"), mem_arena_fl, mem_arena_digest))
     if HAS_MIHAWKGEN:   # (its Vulkan calls through the back end's loaded pointers: vk_loader.h, as every unit of gpu/vk)
         mfl = vfl + ["-include", os.path.join(VK, "vk_loader.h"), "-I" + os.path.join(MIHAWKGEN, "framegen", "include"),
                      "-I" + os.path.join(MIHAWKGEN, "framegen", "src")]

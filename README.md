@@ -1,6 +1,6 @@
 # PS5 Longshot Plus (`PPSA99198`)
 
-**PlayStation 5 Native Port & Cross-Platform Builder (Windows, Linux & macOS) — `v0.3.3-plus`**
+**PlayStation 5 Native Port & Cross-Platform Builder (Windows, Linux & macOS) — `v0.3.40-plus`**
 
 > 🌐 **Language / Idioma:** **English (`README.md`)** · [Español (`README_ES.md` — Guía Completa en Español)](README_ES.md)
 
@@ -14,9 +14,9 @@
 
 ---
 
-## Critical Build & Installation Recommendations (`v0.3.3-plus`)
+## Critical Build & Installation Recommendations (`v0.3.40-plus`)
 
-* **PC Rebuild (`v0.3.3-plus`):** Compiling a fresh `PPSA99198` folder from scratch is highly recommended due to updated console executables (`eboot.bin` / `image.bin`), automatic Title ID `.nup` scanning, compute watchdog telemetry, and RDNA 2 subgroup atomic fixes (`#2088`).
+* **PC Rebuild (`v0.3.40-plus`):** Compiling a fresh `PPSA99198` folder from scratch is highly recommended due to updated console executables (`eboot.bin` / `image.bin`), automatic Title ID `.nup` scanning, compute watchdog telemetry, and RDNA 2 subgroup atomic fixes (`#2088`).
 * **PS5 Clean Installation:** Overwriting files works, but deleting legacy shader caches (`cache/` and `radv-shader-cache/`) is strongly advised to prevent stale pipelines.
 
 ---
@@ -27,42 +27,58 @@ Save data, slots, thumbnails, and settings reside in **`user/`**. Always back up
 
 ---
 
-## Automatic `.nup` ROM Discovery & PS5 Folder Structure
+## Game Data Folder (`Data/`) & PS5 Folder Structure
 
-Automatic ROM scanning verifies the official *Ocarina of Time* Title ID (`0400486024DEC000`) across priority paths:
-1. `/data/longshotplus/roms/` (Primary)
-2. `/data/longshot/roms/` (Fallback)
-3. `/data/eglantineps5/roms/` (Fallback)
-4. `/data/lichii/roms/oot/` (Fallback)
+The builder takes **every game file** from your `.nup` into the title folder: **53 packs in `Data/` and their index
+`Data.idx`**, a small manifest; each pack holds its group's index (about 24.4 GiB on any drive, nothing compressed; damaged files of an incomplete dump point at whole ones of
+the same kind). 186,583 loose files would take 62.5 GiB on an exFAT drive with 256 KB clusters; the packs take the same
+24.4 GiB everywhere and copy over FTP in minutes, not hours. On the console the game reads everything from the packs:
+**no `.nup` is needed on the PS5**, and none is opened. *Game data as a folder* (`--data-folder`) gives loose files
+instead, for mods. Format: [docs/ps5-data-packs.md](docs/ps5-data-packs.md).
 
 ### PS5 Directory Layout Diagram
 
 ```text
 /data/
-├── homebrew/
-│   └── PPSA99198/                     <-- Output folder built by PS5 Longshot Plus Builder
-│       ├── eboot.bin                  <-- Recompiled main PS5 executable
-│       ├── image.bin                  <-- Translated AArch64 game code
-│       ├── longshot_env.txt           <-- Memory & performance switches (PS5 Fat / Pro profile)
-│       ├── longshot_options.ini       <-- In-game menu settings (created on first save)
-│       ├── user/                      <-- ★ YOUR GAME SAVES (ALWAYS BACK UP!)
-│       ├── fsr4/lite/                 <-- Optional AMD FSR 4.1.2 Lite INT8 shader weights
-│       ├── cache/ & radv-shader-cache/ <-- Auto-regenerated shader caches
-│       └── logs/crash_trace.txt       <-- Real-time O_SYNC watchdog & memory telemetry log
-└── longshotplus/roms/oot.nup          <-- ★ Your .nup dump (Title ID 0400486024DEC000)
+└── homebrew/
+    └── PPSA99198/                     <-- Output folder built by PS5 Longshot Plus Builder
+        ├── eboot.bin                  <-- Recompiled main PS5 executable
+        ├── image.bin                  <-- Translated AArch64 game code
+        ├── Data/                      <-- ★ The game's files: 53 packs (Tex.0.pak, Model.pak, ...), ~24.4 GiB
+        ├── Data.idx                   <-- The manifest (each pack holds its group's index): written last, copy it last
+        ├── longshot_data.txt          <-- Which .nup the data came from
+        ├── longshot_env.txt           <-- Memory & performance switches (PS5 Fat / Pro profile)
+        ├── longshot_options.ini       <-- In-game menu settings (created on first save)
+        ├── user/                      <-- ★ YOUR GAME SAVES (ALWAYS BACK UP!)
+        ├── fsr4/lite/                 <-- Optional AMD FSR 4.1.2 Lite INT8 shader weights
+        ├── cache/ & radv-shader-cache/ <-- Auto-regenerated shader caches
+        └── logs/crash_trace.txt       <-- Real-time O_SYNC watchdog & memory telemetry log
 ```
 
 ---
 
 ## Known Gameplay Advisories
 
-* **⚠️ Monster Coliseum:** Currently **not recommended** due to a compute shader (`prog_key=53fcaee4dc45c6ee`) causing GPU hangs after ~30 seconds on RDNA 2.
+* **⚠️ Monster Coliseum:** Currently **not recommended** due to a compute shader (`prog_key=53fcaee4dc45c6ee`) causing GPU hangs after ~30 seconds on RDNA 2. The same shader also froze a cutscene. **Debug tab → GPU freeze shader**: after a run that froze, it names the shader the GPU stopped on (`logs/crash_trace.txt`); **Skip** leaves it out from then on, so you can go on past that place (what it draws there is missing), and **Skipped shaders** puts them back. With **Debug tab → Shader probe** on (off by default, for those working on the game), the next freeze on it also writes its inputs to `crash_trace.txt` (`[PS5-PROBE]` lines) for a fix. The builder now leaves this shader out by default (`ps5/builder/known_gpu_hangs.txt`, written into `longshot_env.txt` as `RX_VK_GPU_SKIP`); turn off *Skip shaders known to hang the GPU* to draw it again.
 * **Verified Areas:** Kokiri Forest, Hyrule Field, Lon Lon Ranch, Kakariko, Zora's Domain, Gerudo Valley, and Forest Temple.
 * **Memory Safety:** If free memory drops below `220 MiB`, a clean `MEMORY_FLOOR_EXIT` triggers to protect saves; simply relaunch from the home screen.
 
 ---
 
-## What's New in `v0.3.3-plus`
+## What's New in `v0.3.40-plus`
+
+* **`.zip` Mod Packages & Mods Tab**: RomFS mods can be dropped in as `.zip` (Store or Deflate, inflated with zlib); each is validated, extracted once to `mod_cache/<slot>/` and reused while unchanged. A new **Mods** tab enables, disables and orders mods, saved in `longshot_mods.ini` (`docs/mods.md`).
+* **DualSense Microphone**: Native PS5 AudioIn capture with a +6 dB saturated gain, shared with the menu's level preview.
+* **Virtual Amiibo**: The game's `nn::nfp` calls are answered by a built-in amiibo core; the builder downloads the AmiiboAPI catalogue and the new **Amiibo** tab picks a figure.
+* **PS5 Memory Management**: Native Direct Memory backend for `mem_arena` with an OffsetAllocator pool (`LONGSHOT_DM_OFFSET_ALLOCATOR`), `ScratchArena` for loading and texture uploads, zone-aware texture eviction, hard trim of free units, tighter VMA blocks and `HOS_PS5_HEAP_GIVE_BACK`.
+* **Zone Diagnostics**: Each texture is tagged with its romfs file; `logs/memory.txt` at each zone change and every minute; zones in the prefetch map.
+* **Stability**: Atomic `vc_kick` re-arm across fiber switches, a crash/freeze report in `bug-reports/`, conservative memory after a kernel panic, and compute shader `02a3a0b9823e14ce` left out on base PS5.
+* **Optional Memory Graph** under the FPS counter, and a runtime version stamp in the log and menu.
+* **Builder**: Pinned PS5 SDK / Mesa forks, synced PS5 base profile and known GPU hangs, and a fixed Windows release job.
+
+---
+
+## What's New in `v0.3.5-plus`
 
 * **Exact Handle Staleness & Descriptor Cache Retention (`RX_VK_EXACT_STALE`, `#2343`)**: Tracks individual destroyed or compacted texture IDs (`gone_note`) and validates cached descriptor handles via `texture_still_resolved` instead of globally invalidating every texture handle per frame, reducing CPU spikes during zone transitions and menu closures on PS5.
 * **Hardware-Aware `Auto (This PS5)` Preset (`PS5 Fat/Slim` vs `PS5 Pro`)**: Automatically configures **`1280x720` with `35%` sharpness** on **PS5 / PS5 Slim** (preventing memory pressure during extended multi-zone play sessions) and **`1920x1080 (native)` with `30%` sharpness** on **PS5 Pro**, paired with `TV Mode`, `AMD FSR 3.1 / FSR 4`, `Auto` dynamic internal resolution, and `2x` Built-in Frame Generation.
@@ -72,8 +88,9 @@ Automatic ROM scanning verifies the official *Ocarina of Time* Title ID (`040048
 * **4-Platform Cross-Platform Release Matrix**: Native `.app` bundles for **macOS Apple Silicon (`arm64`)** and **macOS Intel (`x64`)** alongside **Linux x64 (AppImage)** and **Windows x64 (Portable ZIP)**, each with standalone SHA-256 checksums.
 
 * **Real-Time Clock (`Show clock` — `Off` / `12h` / `24h`)**: New option in **Gameplay** displaying the local system time in the top-right corner of the internal menu bar and the in-game HUD (automatically padded above the FPS counter when both are top-right).
+* **Memory Graphy (`Gameplay` — `Off` / `On`)**: Optional graph under the FPS display showing the game's used and free memory, with minimum and maximum used memory over the last 60 seconds.
 * **Compute Dispatch `RX_VK_SKIP_CODE` & Stage Code Telemetry**: Extended `RX_VK_SKIP_CODE` (and `RX_VK_SKIP_PROG` stage code logging) to compute dispatches to isolate and diagnose RDNA 2 compute shader hangs (such as Monster Coliseum `prog_key=53fcaee4dc45c6ee`).
-* **Enhanced PS5 Pro Profile (`13.2 GiB` Direct Memory)**: Expanded PS5 Pro builder profile (`HOS_PS5_RENDER_MB=3584`, `HOS_PS5_TEX_RESERVE_MB=1600`, `RX_VK_EVICT_MIN_UNUSED=60`) for 3.5 GiB renderer budget and sustained 1024-texel texture retention without affecting base PS5 / PS5 Slim stability.
+* **Enhanced PS5 Pro Profile (`13.2 GiB` Direct Memory)**: Expanded PS5 Pro builder profile (`HOS_PS5_RENDER_MB=3584`, `HOS_PS5_TEX_RESERVE_MB=1800 (base) / 1600 (Pro)`, `RX_VK_EVICT_MIN_UNUSED=60`) for 3.5 GiB renderer budget and sustained 1024-texel texture retention without affecting base PS5 / PS5 Slim stability.
 * **Recompiled CPU Signed-Compare Folding (`A64_SUB_V`, `#1871`)**: Folds subtraction overflow flags (`V = N xor (a < b)`) into single host comparisons across ~170,000 signed branch/select sites, reducing CPU overhead and binary size on PS5.
 * **RDNA 2 / RADV Compute Atomic Hang Fix (`#2088`)**: Serializes subgroup floating-point atomic add loops.
 * **Dedicated ROM Scanner (`/data/longshotplus/roms/`)**: Auto-detects valid `.nup` files.
@@ -170,9 +187,9 @@ share it.**
 1. Copy the whole **`PPSA99198`** folder to **`/data/homebrew/`** on the console, so that it is
    `/data/homebrew/PPSA99198`. Either type the console's address in the builder and press **Send to PS5**, or copy it
    with any FTP program.
-2. Copy your game file to the console as **`/data/longshotplus/roms/oot.nup`** (make the folders if they are not
-   there). It is 25 GB: this is the long copy. Existing files under `/data/longshot/roms/oot.nup`,
-   `/data/eglantineps5/roms/oot.nup`, or `/data/lichii/roms/oot/oot.nup` are also detected automatically.
+2. The folder holds the game's data in **`Data/`** (53 packs, about 24.4 GiB) and **`Data.idx`**: this is the long
+   copy. No `.nup` goes to the console. If you copy with another FTP program, copy `Data.idx` last; a pack copied only
+   in part is named in the game's log (`[ps5] game data: ...`).
 3. Start **Longshot** from the console's home screen, or from your homebrew launcher.
 
 The first visit to each place stutters while its shaders are made; they are kept, and later visits are smooth.
@@ -277,6 +294,13 @@ Your choices are saved in `longshot_options.ini` in the title's folder on the co
 
 Every row of the menu is described in
 [Longshot's own README](https://git.magicbean.dev/MagicBeanDev/Longshot#in-game-menu), for the PC game.
+
+### Amiibo
+
+The game's own amiibo rewards work from a virtual figure: tick **Download amiibo** in the builder (`--amiibo` on the
+command line), then choose a figure in the menu's **Amiibo** tab. The names and pictures are downloaded on your PC into
+your title folder and never shared; no keys or dumps are needed. Details, rows and limits:
+[docs/amiibo.md](docs/amiibo.md).
 
 ### Controls
 
@@ -839,7 +863,7 @@ By default, **PS5 Longshot Plus** runs safely with **AMD FSR 3.1**. To unlock **
 * **Recommended Stability Setting (Zero-Crash Long Sessions):** For players on **PS5 Fat / Slim** who want extended play sessions without sudden memory exits when repeatedly entering and exiting open areas (such as Hyrule Field, Kakariko Village, or Castle Town), open the in-game menu (**Touchpad Click + Options → Graphics**) and set **Output resolution** to **`1280x720`** with **`Built-in` (`FG integrada`)** frame generation—or tune the resolution scale to match your console model (**PS5 Fat/Slim** vs **PS5 Pro**).
 * **Console Model Selection:** The Builder includes dedicated profiles for both **PS5 / PS5 Slim** (12 GB unified memory, 512-texel limit) and **PS5 Pro** (expanded memory mode, 1024-texel limit).
 
-### PS5 Fat / Slim vs PS5 Pro Profile Comparison (`v0.3.3-plus`)
+### PS5 Fat / Slim vs PS5 Pro Profile Comparison (`v0.3.5-plus`)
 
 | Feature / Parameter | PS5 Fat / Slim (`base`) | PS5 Pro (`pro`) |
 | :--- | :--- | :--- |
@@ -854,13 +878,13 @@ By default, **PS5 Longshot Plus** runs safely with **AMD FSR 3.1**. To unlock **
 | **Default `Auto (This PS5)` Output & Sharpness** | `1280x720` (`35%` sharpness — zero-crash long sessions) | `1920x1080 (native)` (`30%` sharpness; supports up to 4K) |
 | **Default Upscaler & Frame Generation** | AMD FSR 3.1 (or FSR 4.1.2 Lite) + Built-in FG 2x | AMD FSR 3.1 (or FSR 4.1.2 Lite) + Built-in FG 2x |
 
-### What is new in v0.3.3-plus
+### What is new in v0.3.5-plus
 - **Pre-map guest memory zeroing (`#68`, `HOS_PS5_ZERO_FIRST=1`):** zeroes direct memory ranges before mapping into guest address space to prevent null-pointer crashes when loading saves.
 - **4 MB GPU import chunks by default (`#74`, `RX_VK_IMPORT_CHUNK_MB=4`, `RX_VK_IMPORT_SPAN_MB=16`):** cuts unused page commits on PS5, freeing 200–330 MiB on base PS5 / PS5 Slim.
 - **O(1) embedded mutex index lookup (`#75`, `HOS_MUTEX_IX=1`):** stores the host object index directly in `nn::os::MutexType + 8`, cutting mutex lookup overhead on PS5.
 - **Upstream stability & memory fixes (`#2194`, `#2258`) + Dual Watchdog + updated `PS5_PayloadSDK` (`55a2de04`).**
 
-### v0.3.3-plus Structural & Platform Notes
+### v0.3.5-plus Structural & Platform Notes
 - **macOS Native Builders & PS5 Dark UI:** Added `macos-arm64` (Apple Silicon) and `macos-x64` (Intel) `.app` bundles with Python 3.13, PyQt6, LLVM/Clang 23, Mach-O tools, Retina `longshot.icns` icon, and the redesigned PS5 dark UI (`#2179` Zora's Domain shader fix included).
 - **PS5 Memory & Sync (`#68`, `#74`, `#75`, `#2194`, `#2258`):** Pre-map zeroing (`HOS_PS5_ZERO_FIRST=1`), 4 MB GPU import chunks (`+200–330 MiB` free on PS5 Fat/Slim), O(1) embedded mutex index (`HOS_MUTEX_IX=1`), fast LDS ASTC decode, Dual Watchdog (`crash_trace.txt`), and updated `PS5_PayloadSDK` (`55a2de04`).
-- **First-Build Shader Cache Rebuild:** Upgrading to `v0.3.3-plus` invalidates `longshot-ps5-work` once due to the updated SDK and Vulkan memory stamp, regenerating the ~38,809 known pipelines cleanly; subsequent builds take seconds.
+- **First-Build Shader Cache Rebuild:** Upgrading to `v0.3.5-plus` invalidates `longshot-ps5-work` once due to the updated SDK and Vulkan memory stamp, regenerating the ~38,809 known pipelines cleanly; subsequent builds take seconds.

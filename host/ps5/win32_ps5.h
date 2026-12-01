@@ -40,7 +40,6 @@ int pthread_setname_np(pthread_t thread, const char *name);   /* (host/ps5/win32
 
 /* dlopen and dlsym over the libraries linked in: "hookshot_vk.dll" is the Vulkan back end, "vulkan-1.dll" RADV, and
    RTLD_DEFAULT the executable's own symbols that the Linux build finds across its .so boundary */
-const char *hos_ps5_nup(void);   /* (the game's package on the console: host/ps5/win32_ps5.c) */
 void *hos_ps5_dlopen(const char *path, int mode);
 void *hos_ps5_dlsym(void *module, const char *name);
 int hos_ps5_dlclose(void *module);
@@ -53,6 +52,10 @@ int hos_ps5_dlclose(void *module);
 
 /* The process ends through the shell (sceSystemServiceLoadExec "exit"): _exit is a crash report on the console */
 __attribute__((noreturn)) void hos_ps5_exit(int code);
+
+/* Release excess decommitted direct memory units back to the console when LONGSHOT_FREE_UNITS_KEEP_MB >= 0 */
+size_t hos_ps5_trim_free_units(size_t keep_bytes);
+void hos_ps5_free_units_stats(size_t *out_retained_bytes, uint64_t *out_released_bytes);
 #ifdef __cplusplus
 }
 #endif

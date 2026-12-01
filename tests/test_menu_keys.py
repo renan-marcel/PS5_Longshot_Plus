@@ -28,6 +28,7 @@ RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 
 FIXTURE = r'''#include "gpu/vk/vk_menu_keys.h"
+#include "gpu/vk/gpu_skip.h"   // (the ini's gpu_skip= line)
 // API_ENUMS
 #include <algorithm>
 #include <atomic>
@@ -101,7 +102,8 @@ static struct {
     float (*aspect_ratio)();
     int64_t (*now_ns)();
     void (*audio_output_select)(const char*);
-} queue_host{take_key_press, nullptr, nullptr, nullptr}, *host;
+    void (*mods_refresh)();
+} queue_host{take_key_press, nullptr, nullptr, nullptr, nullptr}, *host;
 
 static bool keyboard_toggle(int mode, int key, bool queued, bool has_focus = true) {
     opts.menu_shortcut = mode;
@@ -138,7 +140,8 @@ static void test_keyboard() {
 static std::atomic<bool> open_now;
 static int page, ask_sel, listening;
 static bool quick_debug, debug_warning, editing, tab_left, tab_right;
-static constexpr int TAB_DEBUG = 1;
+static constexpr int TAB_DEBUG = 1, TAB_MODS = 2;
+static char mods_error[256];
 static int cur_tab, tab_selected[2];
 [[maybe_unused]] static int warp_warning_action;
 static bool changed, tune_mode;   // (tune_mode: the compact bar, open; it opens when its key is held as the menu opens)

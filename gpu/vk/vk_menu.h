@@ -67,6 +67,7 @@ struct Options {
     int wide_menus = 1;   // ultrawide: the pause, item and map menus 0 at full width (stretched), 1 in the middle 16:9 with the sides
                           // blurred, 2 with black bars (nx2/oot_wide.py, vk_framegen.cpp)
     int show_fps = 0;     // (longshot) the FPS counter: 0 Off, 1 FPS, 2 Frame time, 3 Graph, 4 Breakdown (fps_stats.h; saved as fps_counter=, an old On is 1)
+    int show_memory_graph = 0;  // (longshot) the game's used/free memory under the FPS counter; saved as memory_graphy=
     int fps_corner = 0;   // (longshot) its corner: 0 top right, 1 top left, 2 bottom right, 3 bottom left
     int fps_size = 0;     // (longshot) its size: 0 Auto (the window's height and Menu size), 1 Small, 2 Medium, 3 Large (fixed)
     int fps_version_always = 0;   // (longshot) the version and the hardware lines at every level of the counter, not only at Dev
@@ -112,6 +113,12 @@ struct Options {
     int robust = 0;       // bounds-checked buffer access: 0 Auto (on), 1 Off, 2 On (gpu/vk/vk_main.cpp; RX_VK_ROBUST)
     int descriptor_reuse = 1;  // (on by default since options_version 4) a draw keeps its descriptors through other slots' registrations (gpu/vk/vk_draw.cpp; RX_VK_DESC_REUSE)
     int sampler_cache = 0;     // sampler ids answer their parameters without the registrations' lock (gpu/vk/vk_draw.cpp; RX_VK_SAMPLER_CACHE)
+    int ps5_textures = 0;   // (longshot, PS5) Texture size: 0 Auto (by free memory: RX_VK_TEX_ROOMY_DIM, ps5_tex_tier.h),
+                            // 1 512 always, 2 1024 always (vk_texture.cpp ps5_row_low); for textures made from then on
+    int ps5_memory = 0;     // (longshot, PS5) Memory margin: 0 Standard (the profile's), 1 Safe (more kept for the game),
+                            // 2 Performance (more for textures and the renderer); applies at once (ps5_memory_delta)
+    int shader_probe = 0;      // (longshot) the shader probe, for those working on the game: off by default; on, what watched
+                               // dispatches are given goes to logs/crash_trace.txt (gpu/vk/vk_draw.cpp probe_wanted; RX_VK_PROBE_PROG)
     int astc_rgba8 = 0;   // (longshot) big ASTC textures kept as decoded RGBA8, not re-encoded to BC3 (gpu/vk/vk_texture.cpp bc_ready;
                           // RX_VK_ASTC_RGBA8 over it): the AMD texture workaround. Read once, at the start
     int intel_compiles = 0;   // (longshot) Intel's shader compiler on Windows: 0 Auto (side by side where it was measured,
@@ -135,6 +142,15 @@ struct Options {
                           // (vk_menu_i18n.cpp). Saved as menu_language
     int mic = 1;          // (longshot) the ocarina's microphone: 0 Off, 1 the system's default, 2.. a device as host->mic_name lists it (host/nn_audio_in.c)
     int skip_title = 0;   // (longshot) start with the most recent save, pressing through the title and its file list (host/oot_autoload.c); read at the start
+    // (longshot) the Amiibo tab (vk_menu.cpp amiibo_tick, host/amiibo_core.c): the reader on, the Series row's place (0 All), the
+    // Figure row's place in that series' list (-1 none; not saved: the figure is saved by its ID, amiibo_id), a new tag ID at
+    // each read, the figure touched when the game asks
+    int amiibo_on = 1;
+    int amiibo_series = 0;
+    int amiibo_figure = -1;
+    int amiibo_random = 1;
+    int amiibo_auto = 1;
+    char amiibo_id[17] = {};   // (the figure's amiibo ID, 16 hex digits, "" none: saved as amiibo_figure_id=)
 };
 extern Options opts;
 constexpr int kAutoPreset = 6;   // (the Quality preset Auto (this PC): menu_auto_for_gpu, auto_settings.h)

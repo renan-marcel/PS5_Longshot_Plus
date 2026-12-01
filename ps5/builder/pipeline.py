@@ -41,16 +41,22 @@ MODELS = {
         "attribute3": 0x140040,
         "env": {
             "RX_VK_COMPILE_SHADERS": "most",
-            "RX_VK_TEX_MAX_DIM": "512",
+            "RX_VK_TEX_MAX_DIM": "256",
             "RX_VK_TEX_SKIP_MB": "2",
             "RX_VK_WB_MAX_KB": "1024",
             "HOS_PS5_ZERO_FIRST": "1",
             "RX_VK_IMPORT_CHUNK_MB": "4",
             "RX_VK_IMPORT_SPAN_MB": "16",
             "RX_VK_EXACT_STALE": "1",
-            "HOS_PS5_RENDER_MB": "2560",
-            "HOS_PS5_TEX_RESERVE_MB": "1800",
-            "RX_VK_EVICT_MIN_UNUSED": "30",
+            "HOS_PS5_RENDER_MB": "1280",
+            "HOS_PS5_TEX_RESERVE_MB": "2048",
+            "HOS_PS5_MEM_FLOOR_MB": "256",
+            "RX_VK_EVICT_MIN_UNUSED": "10",
+            "LONGSHOT_ZONE_SCRATCH_ARENA": "1",
+            "HOS_PS5_HEAP_GIVE_BACK": "reclaim",
+            "LONGSHOT_ZONE_TEX_EVICT": "1",
+            "LONGSHOT_FREE_UNITS_KEEP_MB": "64",
+            "LONGSHOT_DM_OFFSET_ALLOCATOR": "1",
         },
     },
     "pro": {
@@ -68,11 +74,16 @@ MODELS = {
             "HOS_PS5_RENDER_MB": "3584",
             "HOS_PS5_TEX_RESERVE_MB": "1600",
             "RX_VK_EVICT_MIN_UNUSED": "60",
+            "LONGSHOT_ZONE_SCRATCH_ARENA": "1",
+            "HOS_PS5_HEAP_GIVE_BACK": "reclaim",
+            "LONGSHOT_ZONE_TEX_EVICT": "1",
+            "LONGSHOT_FREE_UNITS_KEEP_MB": "64",
+            "LONGSHOT_DM_OFFSET_ALLOCATOR": "1",
         },
     },
 }
 STEPS = ["Reading the game's program", "Translating it to C", "Compiling for the console", "Linking", "Making the title folder",
-         "Listing the game's shaders"]
+         "Listing the game's shaders", "Extracting the game's data", "Downloading the amiibo"]
 
 
 class Stop(Exception):
@@ -487,6 +498,7 @@ def link(kit, info, work, objects, lld, nm):
     elf = os.path.join(out, "llvm-pie.elf")
     stubs = [os.path.join(kit, "lib", "stubs", n) for n in ("libSceAgc.so", "libSceAgcDriver.so")]
     sdk_lib = os.path.join(kit, "sdk", "target", "lib")
+    platform_lib = [os.path.join(sdk_lib, "libps5platform.a")] if os.path.exists(os.path.join(sdk_lib, "libps5platform.a")) else []
     args = (["-m", "elf_x86_64", "-pie", "--eh-frame-hdr", "-z", "max-page-size=0x4000", "-mllvm", "-emulated-tls"] +
             [place(a) for a in lk["script"]] + [place(a) for a in lk["flags"]] +
             ["--version-script", os.path.join(kit, "link", "native", "app-symbols.map"),
@@ -494,7 +506,7 @@ def link(kit, info, work, objects, lld, nm):
              "-Map=" + os.path.join(out, "longshot.map"), "-o", elf, os.path.join(kit, "obj", "app_crt.o")] +
             [os.path.join(kit, "obj", n) for n in info["objects"]] + sorted(objects) +
             [os.path.join(kit, "lib", n) for n in ("libavcodec.a", "libswscale.a", "libavutil.a", "libdav1d.a", "libzstd.a")] +
-            stubs + [place(a) for a in lk["inputs"]] + ["--as-needed"] +
+            stubs + [place(a) for a in lk["inputs"]] + platform_lib + ["--as-needed"] +
             sorted(os.path.join(sdk_lib, f) for f in os.listdir(sdk_lib) if f.endswith(".so")) + ["--hash-style=gnu"])
     t0 = time.time()
     run([lld, rsp(os.path.join(out, "link.rsp"), args)], what="the link")
@@ -514,7 +526,41 @@ def link(kit, info, work, objects, lld, nm):
     return elf
 
 
-def title(kit, info, work, elf, native, out, model):
+KNOWN_GPU_HANGS = os.path.join(HERE, "known_gpu_hangs.txt")
+
+
+def known_gpu_hangs(path=KNOWN_GPU_HANGS):
+    """The program keys of known_gpu_hangs.txt: the first word of each line that is not a note, 16 hex digits (anything
+    else there stops the build: a list that says less than it seems to is worse than none)"""
+    keys = []
+    try:
+        lines = open(path, encoding="utf-8").read().splitlines()
+    except FileNotFoundError:
+        return keys
+    for n, line in enumerate(lines, 1):
+        words = line.split()
+        if not words or words[0].startswith("#"):
+            continue
+        key = words[0].lower()
+        if len(key) != 16 or any(c not in "0123456789abcdef" for c in key):
+            raise Stop("%s, line %d: %r is not a program key (16 hex digits)" % (path, n, words[0]))
+        if key not in keys:
+            keys.append(key)
+    return keys
+
+
+def env_text(profile, hangs):
+    """longshot_env.txt: the profile's switches, then the shaders known to hang the GPU (RX_VK_GPU_SKIP, gpu/vk/gpu_skip.h)"""
+    text = ("# Longshot on the PS5: the switches of the profile this folder was built for (%s).\n"
+            "# NAME=VALUE lines; a line starting with # is a note.\n" % profile["name"])
+    text += "".join("%s=%s\n" % kv for kv in sorted(profile["env"].items()))
+    if hangs:
+        text += ("# shaders known to hang the GPU, left out (the builder's known_gpu_hangs.txt; without them: --no-known-skips)\n"
+                 "RX_VK_GPU_SKIP=%s\n" % ",".join(hangs))
+    return text
+
+
+def title(kit, info, work, elf, native, out, model, known_skips=True):
     step(5)
     app = os.path.join(out, info["title_id"])
     if os.path.exists(app):
@@ -538,12 +584,13 @@ def title(kit, info, work, elf, native, out, model):
     j["attribute3"] = profile["attribute3"]
     with open(param, "w", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(j, indent=2) + "\n")
+    hangs = known_gpu_hangs() if known_skips else []   # (left out: known_gpu_hangs.txt; gpu/vk/gpu_skip.h reads the line)
     with open(os.path.join(app, "longshot_env.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write("# Longshot on the PS5: the switches of the profile this folder was built for (%s).\n"
-                "# NAME=VALUE lines; a line starting with # is a note.\n" % profile["name"])
-        f.write("".join("%s=%s\n" % kv for kv in sorted(profile["env"].items())))
+        f.write(env_text(profile, hangs))
     say("profile: %s (attribute3 %#x%s)" % (profile["name"], profile["attribute3"],
                                            "".join("; %s=%s" % kv for kv in sorted(profile["env"].items()))))
+    say("shaders known to hang the GPU: %s" % (", ".join(hangs) + " left out" if hangs else
+                                               "none left out" + ("" if known_skips else " (--no-known-skips)")))
     size = sum(os.path.getsize(os.path.join(d, f)) for d, _, fs in os.walk(app) for f in fs)
     say("title: %s (%d MB)" % (app, size >> 20))
     return app
@@ -600,6 +647,12 @@ def check(a):
         if " T check" not in out:
             raise Stop("the compiled check has no function: %s" % out)
     say("clang: compiles for the console (x86_64-sie-ps5, the kit's SDK)")
+    cache = os.path.join(a.work, "amiibo-cache") if a.work else None
+    say("amiibo cache: %s" % ("none (--work not given)" if not cache else
+                              "%s (%s)" % (cache, "there" if os.path.isdir(cache) else "not there yet: Download amiibo fills it")))
+    r = subprocess.run([sys.executable, "-I", "-c", "import PIL; print(PIL.__version__)"], capture_output=True, text=True)
+    say("pillow (Download amiibo): " + ("PIL %s loads" % r.stdout.strip() if not r.returncode else
+                                        "import PIL fails: the amiibo pictures cannot be made on this PC"))
     say("@@done check")
 
 
@@ -614,6 +667,62 @@ def shader_lists(kit, work, game, app):
     src, env = python_env(kit, work)
     run([sys.executable, "-I", "-u", os.path.join(HERE, "shader_lists.py"), "--src", src, "--nup", game, "--work", work,
          "--out", app], env=env, what="listing the game's shaders")
+
+
+def game_data(kit, work, game, app, folder=False):
+    """(ps5/builder/game_data.py) the game's whole romfs into the title folder: packs in Data/ and Data.idx (the default), or
+    loose files in Data/ (folder). The console reads every game file from there and never the .nup. From a .nup, or from
+    the romfs/ of a game folder given instead"""
+    step(7)
+    src, env = python_env(kit, work)
+    if os.path.isfile(game):
+        given = ["--nup", game]
+    else:
+        romfs = os.path.join(game, "romfs")
+        if not os.path.isdir(romfs) and os.path.basename(os.path.normpath(game)) == "exefs":
+            romfs = os.path.join(os.path.dirname(os.path.normpath(game)), "romfs")
+        if not os.path.isdir(romfs):
+            raise Stop("the game folder has no romfs/: the console needs the game's data (give the .nup instead)")
+        given = ["--romfs", romfs]
+    run([sys.executable, "-I", "-u", os.path.join(HERE, "game_data.py"), "--src", src, "--app", app] + given +
+        (["--folder"] if folder else []), env=env, what="extracting the game's data")
+
+
+def amiibo(kit, work, app, wanted):
+    """(ps5/builder/amiibo.py) the amiibo catalogue and the figures' pictures, downloaded on this PC into <title>/amiibo/
+    (amiibo.idx, figures.pak), only with the option. The download (about 151 MB) is cached in <work>/amiibo-cache, so a
+    second build does not repeat it. Never stops the build: a failure is one warning, and the title keeps the amiibo/ it
+    had (a catalogue from an earlier build, or none). True when amiibo/ was written by this run"""
+    step(8)
+    if not wanted:
+        say("amiibo: skipped (Download amiibo is not on)")
+        return False
+    src, env = python_env(kit, work)
+    idx = os.path.join(app, "amiibo", "amiibo.idx")
+
+    def stamp():   # (amiibo.idx as it is on the disk: amiibo.py replaces it whole when it writes the catalogue, else None)
+        try:
+            st = os.stat(idx)
+        except OSError:
+            return None
+        return st.st_mtime_ns, st.st_size, st.st_ino
+
+    before = stamp()
+    try:
+        run([sys.executable, "-I", "-u", os.path.join(HERE, "amiibo.py"), "--app", app,
+             "--cache", os.path.join(work, "amiibo-cache")], env=env, what="downloading the amiibo")
+        after = stamp()
+        if after is None or after == before:   # (amiibo.py warned and wrote nothing: what is there is an earlier build's)
+            raise Stop("no amiibo/ was written")
+    except (Stop, OSError) as e:
+        why = str(e).splitlines()[0]
+        if before is not None and stamp() is not None:
+            say("warning: the amiibo were not refreshed (%s); the title keeps the catalogue of an earlier build" % why)
+        else:
+            say("warning: the amiibo were not added (%s); the build goes on without them" % why)
+        return False
+    say("amiibo: added to the title folder")
+    return True
 
 
 def build(a):
@@ -637,8 +746,10 @@ def build(a):
     gen = lift(kit, work, exefs, a.lift_jobs or lift_processes(a.memory))
     objects = compile_game(kit, info, work, gen, clang, a.jobs or default_jobs(), a.memory)
     elf = link(kit, info, work, objects, lld, nm)
-    app = title(kit, info, work, elf, native, out, a.model)
+    app = title(kit, info, work, elf, native, out, a.model, not a.no_known_skips)
     shader_lists(kit, work, a.game, app)
+    game_data(kit, work, a.game, app, a.data_folder)
+    amiibo(kit, work, app, a.amiibo)
     say("@@done " + app)
     return app
 
@@ -662,6 +773,13 @@ def main():
     ap.add_argument("--memory", type=float, default=0,
                     help="GB of memory the build may use (default: as much as is free). Lower is slower; %.0f at the least"
                     % MIN_MEMORY_GB)
+    ap.add_argument("--no-known-skips", action="store_true",
+                    help="draw the shaders known to hang the GPU (known_gpu_hangs.txt) instead of leaving them out")
+    ap.add_argument("--data-folder", action="store_true",
+                    help="the game's data as loose files in Data/ (for mods), not packs with an index (the default)")
+    ap.add_argument("--amiibo", action="store_true",
+                    help="download the amiibo catalogue and the figures' pictures (about 42 MB in the title; the download is "
+                    "about 151 MB, once) into the title folder: never share them")
     a = ap.parse_args()
     if not a.check and not (a.game and a.out and a.model):
         ap.error("--game, --out and --model are needed (or --check)")

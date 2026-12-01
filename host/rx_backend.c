@@ -2,6 +2,7 @@
    executable, the only renderer. Loaded at rx_start, before any other rx_* call; a DLL that is missing or finds no usable
    Vulkan device leaves the wgr_* stand-ins in place (host/rx_nowgpu.c, host/posix/linux_stubs.c: once the WebGPU
    renderer's functions, gpu/render, which is built no more), and nothing is drawn (logged). */
+#include "mods.h"
 #include "hos.h"
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +13,7 @@
 #include "../gpu/vk/dlss_math.h"
 #include "control.h"
 #include "audio_output_devices.h"
+#include "amiibo_core.h"
 
 /* the stand-ins when there is no Vulkan back end (host/rx_nowgpu.c, host/posix/linux_stubs.c) */
 int wgr_start(void *hwnd);
@@ -59,6 +61,8 @@ int hos_binding(int set, int button, int slot);
 int hos_mic_count(void);            /* nn_audio_in.c: the microphones, for the Insert menu */
 const char *hos_mic_name(int index);
 void hos_mic_select(int mode, const char *name, int index);
+void hos_mic_preview(int active);
+int hos_mic_level(float *out_level, int *out_state);
 void hos_bind(int set, int button, int slot, int code);
 int hos_prompts_face(void);         /* prompts.c */
 int hos_prompts_live_parts(void);   /* prompts.c */
@@ -67,6 +71,12 @@ void hos_mark_written(const void *p, size_t n);
 #endif
 
 static void host_log(const char *line) { hos_log("%s", line); }
+static int host_memory_usage(uint64_t *used, uint64_t *total) {
+    if (!used || !total || !hos_total_memory) return 0;
+    *total = hos_total_memory;
+    *used = hos_used_memory(hos_program_size);
+    return 1;
+}
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
 int hos_gpu_guest_ranges(uint64_t (*out)[2], int max);
 /* The soft write watch's marks (rt/a64.h A64_MARK, hos_mark_written) over the GPU-visible ranges, read and cleared:
@@ -218,6 +228,20 @@ static void host_slept_ns(int64_t out[2]) {
     out[1] = hos_slept_ns[1] + __atomic_load_n(&hos_acquire_slept_ns, __ATOMIC_RELAXED);
 }
 
+/* The renderer's Amiibo tab (host/amiibo_core.h): the adapters from MkwVkHost's calls to the core's. */
+static int vk_amiibo_status(void) { return amiibo_device_state(); }
+static void vk_amiibo_select(const uint8_t *id, const char *name) {
+    AmiiboFigure f;
+    if (!id) { amiibo_select(NULL); return; }
+    memcpy(f.id, id, sizeof f.id);
+    size_t n = name ? strnlen(name, sizeof f.name - 1) : 0;   /* (cut to 40 bytes) */
+    if (n) memcpy(f.name, name, n);
+    f.name[n] = 0;
+    amiibo_select(&f);
+}
+static void vk_amiibo_touch(int on) { if (on) amiibo_touch(); else amiibo_remove(); }
+static void vk_amiibo_config(int emulation, int random_uid, int auto_touch) { amiibo_config(emulation, random_uid, auto_touch); }
+
 /* (longshot) typed text for the Insert menu's text fields (MkwVkHost.take_text): the window's thread puts each character and
    editing key in (host/display.c WM_CHAR and WM_KEYDOWN, host/posix/display_sdl.c SDL's text input and key events), the menu
    takes them out at its frames, in order. Nothing is kept while no field has the keyboard, and the window then takes no text
@@ -273,6 +297,9 @@ static const MkwVkHost vk_host = {
     host_romfs_dir, host_wide_menus, host_slept_ns, host_fps_timing, hos_prompts_live_parts, host_screen_size,
     host_take_text, hos_options_file,
     hos_audio_output_count, hos_audio_output_info, hos_audio_output_select, hos_audio_output_state,
+    vk_amiibo_status, vk_amiibo_select, vk_amiibo_touch, vk_amiibo_config, host_memory_usage,
+    hos_mic_preview, hos_mic_level,
+    hos_mods_root, hos_mods_refresh, hos_mods_count, hos_mods_info, hos_mods_set_enabled,
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
@@ -564,6 +591,16 @@ int rx_guest_imported(uint64_t lo, uint64_t hi) {
     const int r = vk && vk->guest_imported ? vk->guest_imported(lo, hi) : 0;
     if (away) hos_vcore_back();
     return r;
+}
+/* (host/oot_heap_give_back.c) [lo, hi) less what a GPU import holds, each run left to free_run with the back end's pool locks held
+   (vk_memory.cpp memory_guest_discard); the bytes an import holds. -1, and free_run never called, without a back end that can
+   say: what it does to the pages would then not be shown to be the CPU's alone */
+int64_t rx_guest_discard(uint64_t lo, uint64_t hi, void (*free_run)(void *ctx, uint64_t run_lo, uint64_t run_hi), void *ctx) {
+    if (!vk || !vk->guest_discard) return -1;
+    const int away = hos_vcore_away();   /* (the pool lock, as rx_guest_imported's) */
+    const uint64_t kept = vk->guest_discard(lo, hi, free_run, ctx);
+    if (away) hos_vcore_back();
+    return (int64_t)kept;
 }
 /* (nvn_native.c: the CPU set an event's value) in order with the submits, for the GPU's waits on it */
 int rx_option(int id, int otherwise) { return vk && vk->option ? vk->option(id) : otherwise; }

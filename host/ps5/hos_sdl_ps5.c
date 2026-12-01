@@ -15,10 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ps5platform/microphone.h>
 
 #include "../hos.h"
 #include "../hos_sdl.h"
 #include "platform.h"
+#include "ps5_mic_core.h"
 
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);   /* (RADV, linked in) */
 
@@ -178,16 +180,176 @@ int hos_sdl_audio_open(int freq, int channels, int s16, void (*pull)(void *user,
 }
 int hos_sdl_audio_channels(void) { return 2; }
 
-/* ---- microphones: none ---- */
-int hos_sdl_mic_list(uint32_t *ids, char (*names)[128], int max) { (void)ids, (void)names, (void)max; return 0; }
-void *hos_sdl_mic_open(uint32_t id, int freq, int channels, uint16_t sdl_format) {
-    (void)id, (void)freq, (void)channels, (void)sdl_format;
-    return NULL;
+/* ---- microphones: PS5 AudioIn via libps5platform ---- */
+struct ps5_mic_handle {
+    pthread_mutex_t mu;
+    ps5_microphone_t *dev;
+    int freq;
+    int channels;
+    uint16_t sdl_format;
+    unsigned hw_rate;
+    unsigned frames_per_read;
+    int silent_state;
+    int fatal_error;
+    ps5_mic_ring_t ring;
+    ps5_mic_resampler_t resampler;
+};
+
+static int mic_log_enabled(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("HOS_MIC_LOG") != NULL;
+    return on;
 }
-int hos_sdl_mic_available(void *mic) { (void)mic; return 0; }
-int hos_sdl_mic_read(void *mic, void *dst, int bytes) { (void)mic, (void)dst, (void)bytes; return 0; }
-void hos_sdl_mic_clear(void *mic) { (void)mic; }
-void hos_sdl_mic_close(void *mic) { (void)mic; }
+
+static void ps5_mic_drain_locked(struct ps5_mic_handle *h) {
+    if (!h || !h->dev || h->fatal_error) return;
+    ps5_microphone_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    ps5_microphone_get_stats(h->dev, &stats);
+    const int was_silent = h->silent_state;
+    h->silent_state = stats.silent_state;
+    if (stats.sample_rate && stats.sample_rate != h->hw_rate) {
+        h->hw_rate = stats.sample_rate;
+        ps5_mic_resampler_init(&h->resampler);
+    }
+    if (!was_silent && h->silent_state) {
+        ps5_mic_ring_clear(&h->ring);
+        ps5_mic_resampler_init(&h->resampler);
+    }
+    int16_t raw[512];
+    int16_t resampled[2048];
+    for (int iter = 0; iter < 16; iter++) {
+        const int n = ps5_microphone_read(h->dev, raw, 512, 0);
+        if (n == 0) break;
+        if (n < 0) {
+            h->fatal_error = 1;
+            break;
+        }
+        if (h->silent_state) continue;
+        const size_t out_n = ps5_mic_resample(
+            &h->resampler, raw, (size_t)n, h->hw_rate, (unsigned)h->freq, resampled, 2048);
+        /* DualSense AudioIn returns unboosted raw ADC levels; apply +6 dB (2x) saturated gain
+         * so voice/humming reaches the ocarina threshold without clipping. */
+        for (size_t i = 0; i < out_n; i++) {
+            int32_t v = (int32_t)resampled[i] * 2;
+            if (v > 32767) v = 32767;
+            else if (v < -32768) v = -32768;
+            resampled[i] = (int16_t)v;
+        }
+        ps5_mic_ring_push(&h->ring, resampled, out_n);
+    }
+    if (stats.last_error < 0 && h->ring.count == 0 && h->silent_state == 0) {
+        h->fatal_error = 1;
+    }
+}
+
+int hos_sdl_mic_list(uint32_t *ids, char (*names)[128], int max) {
+    if (max <= 0 || pad_initial_user_id() < 0) return 0;
+    if (ids) ids[0] = 1;
+    if (names) snprintf(names[0], 128, "PS5 Input");
+    return 1;
+}
+
+void *hos_sdl_mic_open(uint32_t id, int freq, int channels, uint16_t sdl_format) {
+    (void)id;
+    if (freq <= 0) freq = 48000;
+    if (channels <= 0) channels = 1;
+    const int user = pad_initial_user_id();
+    if (user < 0) return NULL;
+    ps5_microphone_options_t options;
+    memset(&options, 0, sizeof(options));
+    options.user_id = user;
+    options.sample_rate = 0; /* 48 kHz preferred, 16 kHz fallback */
+    options.frames_per_read = 256;
+    options.queue_frames = 4096;
+    ps5_microphone_t *dev = NULL;
+    const int rc = ps5_microphone_open(&dev, &options);
+    if (rc < 0 || !dev) {
+        if (mic_log_enabled())
+            hos_log("ps5_mic: open failed user=%d rc=0x%08x\n", user, (unsigned)rc);
+        return NULL;
+    }
+    ps5_microphone_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+    ps5_microphone_get_stats(dev, &stats);
+    struct ps5_mic_handle *h = (struct ps5_mic_handle *)calloc(1, sizeof(*h));
+    if (!h) {
+        ps5_microphone_close(dev);
+        return NULL;
+    }
+    pthread_mutex_init(&h->mu, NULL);
+    h->dev = dev;
+    h->freq = freq;
+    h->channels = channels;
+    h->sdl_format = sdl_format;
+    h->hw_rate = stats.sample_rate ? stats.sample_rate : (unsigned)freq;
+    h->frames_per_read = stats.frames_per_read ? stats.frames_per_read : 256;
+    h->silent_state = stats.silent_state;
+    ps5_mic_ring_init(&h->ring);
+    ps5_mic_resampler_init(&h->resampler);
+    if (mic_log_enabled())
+        hos_log("ps5_mic: opened user=%d hw_rate=%u target=%d frames=%u silent=0x%x\n",
+                user, h->hw_rate, h->freq, h->frames_per_read, (unsigned)h->silent_state);
+    return h;
+}
+
+int hos_sdl_mic_available(void *mic) {
+    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
+    if (!h) return 0;
+    pthread_mutex_lock(&h->mu);
+    ps5_mic_drain_locked(h);
+    const int bytes = ps5_mic_ring_available_bytes(&h->ring);
+    pthread_mutex_unlock(&h->mu);
+    return bytes;
+}
+
+int hos_sdl_mic_read(void *mic, void *dst, int bytes) {
+    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
+    if (!h || !dst || bytes <= 0) return 0;
+    pthread_mutex_lock(&h->mu);
+    if (ps5_mic_ring_available_bytes(&h->ring) < bytes)
+        ps5_mic_drain_locked(h);
+    const int got = ps5_mic_ring_pop_bytes(&h->ring, dst, bytes);
+    pthread_mutex_unlock(&h->mu);
+    return got;
+}
+
+void hos_sdl_mic_clear(void *mic) {
+    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    if (h->dev && !h->fatal_error) {
+        int16_t discard[512];
+        for (int iter = 0; iter < 16; iter++) {
+            if (ps5_microphone_read(h->dev, discard, 512, 0) <= 0) break;
+        }
+    }
+    ps5_mic_ring_clear(&h->ring);
+    ps5_mic_resampler_init(&h->resampler);
+    pthread_mutex_unlock(&h->mu);
+}
+
+void hos_sdl_mic_close(void *mic) {
+    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
+    if (!h) return;
+    pthread_mutex_lock(&h->mu);
+    ps5_microphone_t *dev = h->dev;
+    h->dev = NULL;
+    pthread_mutex_unlock(&h->mu);
+    if (dev) ps5_microphone_close(dev);
+    pthread_mutex_destroy(&h->mu);
+    free(h);
+}
+
+int hos_sdl_mic_status(void *mic) {
+    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
+    if (!h) return -1;
+    pthread_mutex_lock(&h->mu);
+    ps5_mic_drain_locked(h);
+    const int status = h->fatal_error ? -1 : (h->silent_state ? 0 : 1);
+    pthread_mutex_unlock(&h->mu);
+    return status;
+}
 
 /* ---- the controller: player 0's DualSense, as SDL3 numbers a gamepad's buttons and axes ---- */
 static struct pad pad_now;
