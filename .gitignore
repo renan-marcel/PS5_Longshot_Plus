@@ -17,6 +17,8 @@ gamefile/
 *.xcz
 # (saves: only the scrubbed ones in assets/saves, CONTRIBUTING.md)
 *.sav
+longshot_mods.ini
+longshot_mods.ini.new
 !/assets/saves/**/*.sav
 
 # ---- build output and caches ----

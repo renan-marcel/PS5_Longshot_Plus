@@ -45,6 +45,7 @@ OUT = os.path.join(ROOT, "work", "ps5")
 HOST, POSIX, PS5 = (os.path.join(ROOT, "host", d) for d in ("", "posix", "ps5"))
 VK = os.path.join(ROOT, "gpu", "vk")
 OPUS = os.path.join(ROOT, "third_party", "opus")
+ZLIB = os.path.join(ROOT, "third_party", "zlib")
 LSFG = os.path.join(ROOT, "third_party", "lsfg")
 # PS5_MihawkGen (github.com/mihawk-99/PS5_MihawkGen, GPL-3.0-or-later), checked out beside this repository: its generator
 # (framegen/src) is compiled in and its trained network goes beside the game, as PS5_RetroArch's build has them. Absent:
@@ -103,11 +104,11 @@ def jobs_for(rt64, gen_dir):
 
     # the runtime: host/ as Linux builds it, without SDL's loader (host/ps5/hos_sdl_ps5.c) and the Linux-only files
     host_digest = tree_digest(HOST, rt64, GEN) + tree_digest(os.path.join(VK), ext=("vk_api.h", "dlss_math.h")) + \
-        tree_digest(os.path.join(ROOT, "libs", "mem_arena", "include"))
+        tree_digest(os.path.join(ROOT, "libs", "mem_arena", "include")) + tree_digest(ZLIB)
     host_fl = COMMON + [MKDIR, "-I" + POSIX, "-D_GNU_SOURCE", "-I" + HOST, "-I" + rt64, "-I" + GEN,
                         "-I" + os.path.join(ROOT, "libs", "mem_arena", "include"), "-O2", "-mcx16", "-DA64_POLLING",
                         "-DA64_WRITE_TRACK", "-I" + os.path.join(OPUS, "include"), "-I" + os.path.join(FFMPEG, "include"),
-                        "-I" + os.path.join(DEPS, "zstd", "include"),
+                        "-I" + os.path.join(DEPS, "zstd", "include"), "-I" + ZLIB,
                         "-I" + os.path.join(pkg("vulkanheaders", "v1.4.345"), "include"),
                         "-Werror=implicit-function-declaration"]
     skip = {"display.c", "mf_av1.c", "rx_nowgpu.c", "pgo_rt.c", "hos_sdl.c", "mingw_msvc_shims.c", "msvc_oldnames.c", "dav1d_av1.c"}
@@ -126,6 +127,11 @@ def jobs_for(rt64, gen_dir):
     for rel in open(os.path.join(OPUS, "sources.txt")).read().split():
         out.append((os.path.join(OPUS, rel), os.path.join(OUT, "obj", "opus_" + rel.replace("/", "_")[:-2] + ".o"), ofl,
                     "opus-1.5.2"))
+
+    # (zlib: host/mod_zip.c inflates a .zip mod package's Deflate entries with it. Its objects are not compiled here: RADV's
+    # archive carries Mesa's own zlib and is linked --whole-archive (PS5_Vulkan tools/radv-link.sh), so a second copy is a
+    # duplicate symbol. The runtime includes third_party/zlib's zlib.h (-I ZLIB above) and links against RADV's, as the
+    # fonts read with the console's zstd and not third_party/zstd)
 
     # the Vulkan back end, Eden's recompiler and sirit, as nx2/build.py's vk_sources (C++20 with exceptions: Eden throws)
     import build as upstream   # (nx2/build.py: the source list, kept in one place)

@@ -58,6 +58,9 @@ HOST = os.path.join(kit.HERE, "..", "host")
 OPUS = os.path.join(kit.HERE, "..", "third_party", "opus")
 ZSTD = os.path.normpath(os.path.join(kit.HERE, "..", "third_party", "zstd", "lib"))
 ZSTD_HOST = ("prompts.c", "hos_zstd.c")   # (the host files that use it: a mod's size table; the game's stream decode)
+ZLIB = os.path.normpath(os.path.join(kit.HERE, "..", "third_party", "zlib"))
+ZLIB_HOST = ("mod_zip.c",)   # (the host file that uses it: a .zip mod package's Deflate entries)
+ZLIB_SOURCES = ("adler32.c", "crc32.c", "inffast.c", "inflate.c", "inftrees.c", "zutil.c")   # (the decoder: third_party/zlib)
 OBJ_CACHE = os.path.join(kit.WORK, "objcache")
 # (LONGSHOT_OBJ_STORE: one store of objects for every work folder, nx2/object_store.py. Its folder for this work folder's compiler
 # and headers, or None)
@@ -577,6 +580,13 @@ def zstd_jobs(cc, flags, obj_dir, prefix, extra=b""):
             for f in ("common/debug.c", "common/entropy_common.c", "common/error_private.c", "common/fse_decompress.c",
                       "common/xxhash.c", "common/zstd_common.c", "decompress/huf_decompress.c", "decompress/zstd_ddict.c",
                       "decompress/zstd_decompress.c", "decompress/zstd_decompress_block.c")]
+
+
+def zlib_jobs(cc, flags, obj_dir, prefix, extra=b""):
+    """zlib's decoder (third_party/zlib, plain C) as compile jobs, objects <prefix><name>.o: in the runtime (host/mod_zip.c)"""
+    deps = b"".join(open(os.path.join(ZLIB, f), "rb").read() for f in sorted(os.listdir(ZLIB)) if f.endswith(".h"))
+    return [(cc, os.path.join(ZLIB, f), os.path.join(obj_dir, prefix + f[:-2] + ".o"), flags, deps + extra)
+            for f in ZLIB_SOURCES]
 
 
 def cpm_dirs(work=None):
@@ -1534,14 +1544,17 @@ def main():
         host_deps += open(os.path.join(dav1d, "include", "dav1d", "version.h"), "rb").read()
         print("AV1 movies: dav1d (%s)" % dav1d, flush=True)
     zstd_api = b"".join(open(os.path.join(ZSTD, f), "rb").read() for f in sorted(os.listdir(ZSTD)) if f.endswith(".h"))   # (ZSTD_HOST's)
+    zlib_api = b"".join(open(os.path.join(ZLIB, f), "rb").read() for f in ("zlib.h", "zconf.h"))   # (ZLIB_HOST's)
     jobs += [(cc, s, os.path.join(obj_dir, "host_" + os.path.basename(s)[:-2] + ".o"),
               host_fl + ["-I" + os.path.join(OPUS, "include")] +
               (["-I" + os.path.join(FFMPEG, "include")] if FFMPEG else []) +
               (FFMPEG_LX[0] if LINUX and FFMPEG_LX else []) +
               ([stamp_def] if os.path.basename(s) == "hos_main.c" else []) +
               (["-I" + ZSTD] if os.path.basename(s) in ZSTD_HOST else []) +
+              (["-I" + ZLIB] if os.path.basename(s) in ZLIB_HOST else []) +
               (dav1d_fl if os.path.basename(s) in ("nn_video.c", "dav1d_av1.c") else []),
-              host_deps + (zstd_api if os.path.basename(s) in ZSTD_HOST else b"")) for s in host_srcs]
+              host_deps + (zstd_api if os.path.basename(s) in ZSTD_HOST else b"") +
+              (zlib_api if os.path.basename(s) in ZLIB_HOST else b"")) for s in host_srcs]
     # libopus 1.5.2 (third_party/opus, from TOTKPort): nn::codec's hardware Opus decoder (host/nn_codec.c)
     # (longshot: built for the same CPU target as the rest (CPU), so its float code can be vectorized where the target has
     # AVX2: the vendored copy has no x86 intrinsics files of its own)
@@ -1556,6 +1569,10 @@ def main():
     if host_srcs:
         jobs += zstd_jobs(cc, target() + THIRD_PARTY_CPU + ["-O2", "-g0", "-DNDEBUG", "-Wno-everything", "-DZSTD_DISABLE_ASM",
                                                             "-DZSTD_LEGACY_SUPPORT=0", "-DZSTD_MULTITHREAD=0"], obj_dir, "zstd_",
+                          tp_deps)
+    # zlib's decoder: host/mod_zip.c inflates a .zip mod package's Deflate entries with it
+    if host_srcs:
+        jobs += zlib_jobs(cc, target() + THIRD_PARTY_CPU + ["-O2", "-g0", "-DNDEBUG", "-Wno-everything"], obj_dir, "zlib_",
                           tp_deps)
     # the Vulkan back end, a DLL of its own (the only renderer): CPM cache, LONGSHOT_*_HEADERS, or system includes
     vk_jobs = []

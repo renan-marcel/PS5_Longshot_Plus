@@ -1,49 +1,64 @@
-# RomFS mods: the existing file contract
+# RomFS mods
 
-This is the file-replacement path Longshot already implements, the first tier proposed in
-[issue 42](https://git.magicbean.dev/MagicBeanDev/Longshot/issues/42). It is not a new manifest format or a promise of
-chest tables, item/check events, native modules or Archipelago support. The example below uses invented text files,
-not a dump, a seed or a playable mod.
+On the PS5, copy a mod such as `02-Interface.zip` to `/data/homebrew/PPSA99198/mods/`. Open Longshot's
+settings menu, use L1/R1 to reach **Mods**, select a row with the D-pad, then press the confirm button to
+toggle it between **Ativado** and **Desativado**. Each mod has an independent saved choice. The game saves
+the choice immediately. Close and reopen the game to apply it.
+
+On PC the default folder is `mods` beside the game. `HOS_MODS` overrides the root on both platforms. It names
+the folder containing the mods. The empty Mods tab shows the effective folder. Leaving and reentering the
+tab refreshes the catalog while the game's current RomFS index stays in use. The empty Mods tab prints the
+effective folder path so the player can copy packages to the right location.
 
 ## What a file mod contains
 
-A mod is a folder with a `romfs` subfolder. Paths below it replace or add to the game's RomFS; the game still has to
-understand their contents. There is no file-extension allowlist or format validator. A file mod does not supply host
-code or callbacks. An `exefs` folder is noticed and logged, but its patches are not applied: Longshot compiles the
-game's instructions ahead of time. Scripts, native libraries and a manifest beside `romfs` are not executed or read
-as a mod interface. This is not a security sandbox or a guarantee that a mod cannot damage a save.
+A mod supplies replacement or additional RomFS files. Use either of these layouts:
+
+- Folder: `mods/02-Interface/romfs/UI/icone.bin`
+- ZIP: `mods/02-Interface.zip` containing `romfs/UI/icone.bin` or `Interface/romfs/UI/icone.bin`
+
+Both examples serve `rom:/UI/icone.bin`. Each `.zip` or `.ZIP` is one catalog entry, with its filename as
+the display name. No manifest is required. Paths are resolved against one RomFS root per ZIP. The game
+must understand the assets at those paths. ExeFS-only packages and folders appear as **Incompatible**.
+The game compiles its original instructions ahead of time, so it leaves out ExeFS patches.
 
 Generate game-derived files from the player's own supported dump and keep them local. A recipe or an authored
-example can be shared; generated game files cannot. Use separate copied saves when trying a real mod. Removing a
-mod does not undo progress already saved with it, and this loader does not create per-mod or per-seed save profiles.
+example can be shared. Use separate copied saves when trying a real mod. Removing a mod does not undo
+progress already saved with it.
 
-## Discovery, ordering and disabling
+## Discovery, toggles and precedence
 
-`host/mods.c` implements these rules in `hos_mods_init`, `find_mods`, `mod_cmp` and `index_romfs`:
+- Mods can be nested up to four levels below the collection root, for example
+  `mods/contents/<title id>/<name>/romfs`. Discovery skips dot-prefixed directories and stops descending
+  once it finds a folder mod.
+- A new ZIP starts **Disabled**. Existing folder mods start enabled unless their name or an ancestor starts
+  with `-` or `_`. A saved toggle takes precedence over these defaults. Preferences live in
+  `longshot_mods.ini` beside the title's settings file. Replacing a ZIP at the same relative path keeps
+  its preference. The path, including the extension and any parent folders, identifies the mod.
+- **Disabled · Restart to apply** means the mod is still loaded in the current session. Enabling a mod that
+  was off at startup shows the same restart notice next to **Enabled**. Undoing the toggle clears the notice.
+  A save error leaves the previous preference in place. A ZIP removed from the root drops from the catalog
+  on refresh and from the index on the next start.
+- Enabled, valid mods are sorted by their full relative paths, ignoring case. Names differing only by case
+  are ordered by their original bytes. The last mod supplying a file wins. The same order applies to folder
+  mods and ZIPs. Disabling the winner reveals the preceding replacement or the base file on the next start.
+- RomFS lookup normalizes slashes and case. Use the game's spelling for portable files and directory
+  listings. In folder mods, directory links are skipped and existing file links are still supported.
 
-- The default root is `mods` beside the game executable. `HOS_MODS` selects another root; it points at the folder
-  **containing mods**, not a mod's `romfs` folder. Nothing is downloaded or unpacked.
-- A directory with `romfs` or `exefs`, from one to four levels below that root, is a mod. For example,
-  `mods/contents/<title id>/<name>/romfs` works. Discovery stops below a directory recognized as a mod. A `romfs`
-  folder directly in the root is not itself the usual `<name>/romfs` layout.
-- During discovery a directory starting with `.`, `-` or `_` is skipped, including all mods below it. Rename
-  `02-example` to `_02-example` while the game is stopped to disable it. These prefixes do not disable files or
-  folders *inside* an already discovered `romfs` tree.
-- Mods are sorted by their **whole path relative to the root**, ignoring case, not just by their last folder name.
-  The last mod supplying a path wins. Use distinct numbered names at the same level (`01-...`, `02-...`) when you
-  need an obvious order. Avoid names that differ only by case: their order is not defined.
-- RomFS lookup normalizes slashes and case. Do not ship two file paths that differ only by case; which is indexed
-  last within one mod is not defined. Use the game's exact spelling for portable files and directory listings.
-- Directory links inside a mod's RomFS, including a linked `romfs` root, are not followed. File links are supported;
-  they are not a containment boundary. Keep paths short and the tree shallow: the loader has fixed path buffers and
-  stops descending beyond 32 RomFS directory levels. These limits are not a package-validation service.
-- Discovery and indexing happen once at startup. Stop the game before adding, removing, renaming or editing a mod,
-  then restart; there is no hot-reload contract.
+The loader extracts active ZIPs in blocks to `cache/mods-v1/` beside the title, outside the mods folder.
+It supports Store and Deflate (inflated with zlib, `third_party/zlib`) and checks entry paths, expanded sizes and CRCs before publishing an
+extraction. Limits are 16,384 entries, 32 directory levels, 512 MiB per file, 2 GiB of expanded RomFS
+data and 3 GiB per ZIP. Encrypted, split and ZIP64 archives are unsupported. Archives with unsafe paths,
+links, colliding names, ambiguous RomFS roots or damaged contents show a reason. Damage in a compressed
+payload can be detected when the game first extracts the enabled ZIP.
 
-`hos_mods_romfs` selects the winning file; `host/nn_fs.c` uses it for read-only mounts and adds mod-only directory
-entries through `hos_mods_dir_extras`. A missing replacement falls back to the game's file. A directory cannot be
-opened as a replacement file. The testing-only `HOS_FS_OVERLAY` can override this selection; leave it unset when
-checking a mod's order.
+An unchanged ZIP reuses its completed extraction. Updated ZIPs get a new cache path so a running game
+can keep reading its current files. Interrupted extractions are left out of the index. You can remove the
+cache with the game closed to reclaim space from old versions and interrupted stages. The original ZIPs,
+base files and saves stay in their own folders.
+
+The same RomFS index serves replacements and directory extras with packed base data (`Data.idx` and
+`Data/`) or loose files. Leave the testing override `HOS_FS_OVERLAY` unset when verifying mod precedence.
 
 ## Resource sizes and prompts
 
@@ -104,13 +119,5 @@ The example has these independently checked results:
 
 A final negative case points `HOS_MODS` at a single mod instead of the collection and checks that it does not load
 that mod. The existing size-table checks still run afterwards. On Windows and macOS this driver's filesystem
-fixture is explicitly skipped; its table-merge checks are separate. Native Windows filesystem behavior and a real
-Clawshot seed with controller prompts still need their own tests.
-
-## What this does not decide
-
-There is no compatibility/version field, dependency solver, catalog, per-seed profile, Mods tab, chest-table format,
-item/check service or loadable native-module ABI in this contract. Those are separate decisions in issue 42. In
-particular a checked location must not be treated as a successful local item grant. Co-op's internal session hooks
-are not a mod-loading interface. Documenting the working file route does not choose core-first versus module-first
-co-op, and does not require either of the unmerged text-field or co-op changes.
+fixture is explicitly skipped; its table-merge checks are separate. The ZIP tests run with `python -I -B tests/test_mods_zip.py` on Linux. They use authored loose and packed base
+files and exercise the PS5 file-routing code.
