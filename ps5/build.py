@@ -128,10 +128,10 @@ def jobs_for(rt64, gen_dir):
         out.append((os.path.join(OPUS, rel), os.path.join(OUT, "obj", "opus_" + rel.replace("/", "_")[:-2] + ".o"), ofl,
                     "opus-1.5.2"))
 
-    # zlib's decoder (host/mod_zip.c: a .zip mod package's Deflate entries), as nx2/build.py's zlib_jobs
-    zfl = COMMON + ["-O2", "-DNDEBUG"]
-    for f in ("adler32.c", "crc32.c", "inffast.c", "inflate.c", "inftrees.c", "zutil.c"):
-        out.append((os.path.join(ZLIB, f), os.path.join(OUT, "obj", "zlib_" + f[:-2] + ".o"), zfl, tree_digest(ZLIB)))
+    # (zlib: host/mod_zip.c inflates a .zip mod package's Deflate entries with it. Its objects are not compiled here: RADV's
+    # archive carries Mesa's own zlib and is linked --whole-archive (PS5_Vulkan tools/radv-link.sh), so a second copy is a
+    # duplicate symbol. The runtime includes third_party/zlib's zlib.h (-I ZLIB above) and links against RADV's, as the
+    # fonts read with the console's zstd and not third_party/zstd)
 
     # the Vulkan back end, Eden's recompiler and sirit, as nx2/build.py's vk_sources (C++20 with exceptions: Eden throws)
     import build as upstream   # (nx2/build.py: the source list, kept in one place)

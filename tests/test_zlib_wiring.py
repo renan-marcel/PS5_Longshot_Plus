@@ -1,9 +1,9 @@
-"""Game-free: zlib's decoder (third_party/zlib) is built wherever host/mod_zip.c is, from the same files.
+"""Game-free: zlib's decoder (third_party/zlib) is built and linked once wherever host/mod_zip.c is.
 
 host/mod_zip.c inflates a .zip mod package's Deflate entries with zlib. The Windows and Linux runtime (nx2/build.py
-ZLIB_SOURCES), the PS5 title and its kit (ps5/build.py), the release's third-party objects (nx2/third_party_objects.py
-SOURCES) and the AppImage's sources (scripts/linux/appimage.sh) each name it; a file missing from one of them fails a
-player's link, not this repository's checks. Read from the sources; nothing is compiled.
+ZLIB_SOURCES), the PS5 title (ps5/build.py: zlib.h only, the zlib linked is the one in RADV's archive), the release's
+third-party objects (nx2/third_party_objects.py SOURCES) and the AppImage's sources (scripts/linux/appimage.sh) each name
+it; a file missing from one of them, or a second copy on the PS5, fails a player's link, not this repository's checks. Read from the sources; nothing is compiled.
 
 python -I tests/test_zlib_wiring.py
 """
@@ -43,17 +43,18 @@ def main():
     need("zlib_jobs(" in nx2[nx2.index("def zlib_jobs("):] and nx2.count("zlib_jobs(") >= 2,
          "nx2/build.py does not compile zlib_jobs into the runtime")
 
-    m = re.search(r'for f in \(([^)]*)\):\s*\n\s*out\.append\(\(os\.path\.join\(ZLIB, f\)', ps5)
-    need(m, "ps5/build.py does not compile zlib's decoder from ZLIB")
-    need(re.findall(r'"([^"]+)"', m.group(1)) == sources, "ps5/build.py's zlib files differ from nx2/build.py ZLIB_SOURCES")
-    need('"-I" + ZLIB' in ps5, "ps5/build.py's runtime does not include third_party/zlib")
-    need("obj/zlib_*" in kit, "the PS5 kit's NOTICE.md does not name zlib's objects")
+    # (the PS5: zlib.h only. RADV's archive is linked --whole-archive and carries Mesa's zlib; a second copy is a duplicate
+    # symbol at the title's link, which the kit's build does not reach)
+    need('"-I" + ZLIB' in ps5, "ps5/build.py's runtime does not include third_party/zlib's zlib.h")
+    need("os.path.join(ZLIB, f)" not in ps5 and '"zlib_"' not in ps5,
+         "ps5/build.py compiles zlib: RADV's archive (linked --whole-archive) has Mesa's, a duplicate symbol at the link")
+    need("obj/zlib_*" not in kit, "the PS5 kit's NOTICE.md names zlib objects the kit does not have")
 
     need('"third_party/zlib/"' in objects, "nx2/third_party_objects.py SOURCES leaves third_party/zlib out")
     need(re.search(r"^cp -a .*\bthird_party/zlib\b", appimage, re.M), "the AppImage does not ship third_party/zlib")
     need('#include "zlib.h"' in zip_c and "inflateInit2(" in zip_c and "crc32(" in zip_c,
          "host/mod_zip.c does not inflate with zlib")
-    print("ok: zlib's %d decoder files are built by nx2/build.py and ps5/build.py and shipped" % len(sources))
+    print("ok: zlib's %d decoder files are built by nx2/build.py and shipped; the PS5 links RADV's" % len(sources))
 
 
 if __name__ == "__main__":
