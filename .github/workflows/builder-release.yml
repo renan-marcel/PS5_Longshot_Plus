@@ -110,7 +110,7 @@ jobs:
       - name: Unpack the kit
         run: mkdir -p dist && tar -C dist -xf kit.tar && rm kit.tar
       - name: What the packaging needs
-        run: sudo apt-get update && sudo-get install -y --no-install-recommends g++ xz-utils || sudo apt-get install -y --no-install-recommends g++ xz-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends g++ xz-utils
       - name: Build Windows x64 ZIP
         run: python3 -I ps5/builder/package.py --system windows-x64
       - uses: actions/upload-artifact@v5
