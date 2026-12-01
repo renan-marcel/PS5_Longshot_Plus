@@ -1,6 +1,6 @@
 # PS5 Longshot Plus (`PPSA99198`)
 
-**PlayStation 5 Native Port & Cross-Platform Builder (Windows, Linux & macOS) — `v0.3.5-plus`**
+**PlayStation 5 Native Port & Cross-Platform Builder (Windows, Linux & macOS) — `v0.3.40-plus`**
 
 > 🌐 **Language / Idioma:** **English (`README.md`)** · [Español (`README_ES.md` — Guía Completa en Español)](README_ES.md)
 
@@ -14,9 +14,9 @@
 
 ---
 
-## Critical Build & Installation Recommendations (`v0.3.5-plus`)
+## Critical Build & Installation Recommendations (`v0.3.40-plus`)
 
-* **PC Rebuild (`v0.3.5-plus`):** Compiling a fresh `PPSA99198` folder from scratch is highly recommended due to updated console executables (`eboot.bin` / `image.bin`), automatic Title ID `.nup` scanning, compute watchdog telemetry, and RDNA 2 subgroup atomic fixes (`#2088`).
+* **PC Rebuild (`v0.3.40-plus`):** Compiling a fresh `PPSA99198` folder from scratch is highly recommended due to updated console executables (`eboot.bin` / `image.bin`), automatic Title ID `.nup` scanning, compute watchdog telemetry, and RDNA 2 subgroup atomic fixes (`#2088`).
 * **PS5 Clean Installation:** Overwriting files works, but deleting legacy shader caches (`cache/` and `radv-shader-cache/`) is strongly advised to prevent stale pipelines.
 
 ---
@@ -62,6 +62,19 @@ instead, for mods. Format: [docs/ps5-data-packs.md](docs/ps5-data-packs.md).
 * **⚠️ Monster Coliseum:** Currently **not recommended** due to a compute shader (`prog_key=53fcaee4dc45c6ee`) causing GPU hangs after ~30 seconds on RDNA 2. The same shader also froze a cutscene. **Debug tab → GPU freeze shader**: after a run that froze, it names the shader the GPU stopped on (`logs/crash_trace.txt`); **Skip** leaves it out from then on, so you can go on past that place (what it draws there is missing), and **Skipped shaders** puts them back. With **Debug tab → Shader probe** on (off by default, for those working on the game), the next freeze on it also writes its inputs to `crash_trace.txt` (`[PS5-PROBE]` lines) for a fix. The builder now leaves this shader out by default (`ps5/builder/known_gpu_hangs.txt`, written into `longshot_env.txt` as `RX_VK_GPU_SKIP`); turn off *Skip shaders known to hang the GPU* to draw it again.
 * **Verified Areas:** Kokiri Forest, Hyrule Field, Lon Lon Ranch, Kakariko, Zora's Domain, Gerudo Valley, and Forest Temple.
 * **Memory Safety:** If free memory drops below `220 MiB`, a clean `MEMORY_FLOOR_EXIT` triggers to protect saves; simply relaunch from the home screen.
+
+---
+
+## What's New in `v0.3.40-plus`
+
+* **`.zip` Mod Packages & Mods Tab**: RomFS mods can be dropped in as `.zip` (Store or Deflate, inflated with zlib); each is validated, extracted once to `mod_cache/<slot>/` and reused while unchanged. A new **Mods** tab enables, disables and orders mods, saved in `longshot_mods.ini` (`docs/mods.md`).
+* **DualSense Microphone**: Native PS5 AudioIn capture with a +6 dB saturated gain, shared with the menu's level preview.
+* **Virtual Amiibo**: The game's `nn::nfp` calls are answered by a built-in amiibo core; the builder downloads the AmiiboAPI catalogue and the new **Amiibo** tab picks a figure.
+* **PS5 Memory Management**: Native Direct Memory backend for `mem_arena` with an OffsetAllocator pool (`LONGSHOT_DM_OFFSET_ALLOCATOR`), `ScratchArena` for loading and texture uploads, zone-aware texture eviction, hard trim of free units, tighter VMA blocks and `HOS_PS5_HEAP_GIVE_BACK`.
+* **Zone Diagnostics**: Each texture is tagged with its romfs file; `logs/memory.txt` at each zone change and every minute; zones in the prefetch map.
+* **Stability**: Atomic `vc_kick` re-arm across fiber switches, a crash/freeze report in `bug-reports/`, conservative memory after a kernel panic, and compute shader `02a3a0b9823e14ce` left out on base PS5.
+* **Optional Memory Graph** under the FPS counter, and a runtime version stamp in the log and menu.
+* **Builder**: Pinned PS5 SDK / Mesa forks, synced PS5 base profile and known GPU hangs, and a fixed Windows release job.
 
 ---
 
