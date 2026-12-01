@@ -326,6 +326,8 @@ folders.
 - **NotRexed and the Hookshot contributors**: Hookshot and the a64-kit tools.
 - **HeydeMoura**: the PS5 port (`PS5_Vulkan`, RADV on the PS5) and the cross-platform builder.
 - **groovy2312**: PS5 Longshot Plus, which this repository is forked from.
+- **[renan-marcel](https://github.com/renan-marcel)**: maintainer of this fork: `.zip` mods and the Mods tab, the DualSense
+  microphone, virtual amiibo, PS5 memory management and the v0.3.40-plus release.
 - **Eden** and **Eglantine** (shader recompiler), **suyu** (graphics decoders, AArch64 translator), **Mesa** (RADV,
   NAK), **[EvilBoyce](https://github.com/evilmfkr/Hookshot)**, **[Lichii](https://github.com/zortos293/Lichii)**,
   **[nxnative](https://github.com/seedds/nxnative)**, **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)**,
