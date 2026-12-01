@@ -15,6 +15,7 @@
 #include "hos_paths.h"
 #include "game_layout.h"
 #include "options_path.h"
+#include "mods.h"
 #include "amiibo_core.h"   /* (the virtual amiibo's folder and event hooks, at start) */
 #include "hos_wide_size.h"   /* (the widescreen picture's size, shared with the Insert menu) */
 #include "../gpu/vk/vk_api.h"
@@ -2246,8 +2247,7 @@ static int game_main(int argc, char **argv) {
 #ifndef A64_MEM_ZERO
     memory_notice();
 #endif
-    void hos_mods_init(const char *image_path);
-    hos_mods_init(image);   /* mods.c: <exe folder>\mods (RomFS files) */
+    hos_mods_init(image);   /* (preferences before building the RomFS index) */
 
     Ctx *c = hos_boot_main_thread(hos_main_stack_size);
     uint64_t sp = c->x[31];

@@ -185,7 +185,7 @@ POSIX_PIECES = ["static DWORD error_of(int e) {", "static void slashes(char *dst
                 "HANDLE FindFirstFileA(LPCSTR pattern, WIN32_FIND_DATAA *fd) {",
                 "BOOL FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd) {", "BOOL FindClose(HANDLE h) {",
                 "BOOL CreateDirectoryA(LPCSTR name, void *attr) {",   # (prompts.c makes cache/prompts)
-                "BOOL DeleteFileA(LPCSTR name) {", "BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {"]   # (and moves its files in)
+                "BOOL RemoveDirectoryA(LPCSTR name) {", "BOOL DeleteFileA(LPCSTR name) {", "BOOL MoveFileA(LPCSTR from, LPCSTR to) {", "BOOL MoveFileExA(LPCSTR from, LPCSTR to, DWORD flags) {"]   # (and moves its files in)
 
 
 def documented_example_checks(exe, tmp):
@@ -234,7 +234,7 @@ def documented_example_checks(exe, tmp):
         return out
 
     log = run("HOS_MODS root, discovery, full-path order and lookup", mods, expected)
-    check("03-code-only: exefs patches are left out" in log, "the example's ExeFS warning is missing")
+    check("03-code-only: incompatible (ExeFS only" in log, "the example's ExeFS warning is missing")
     run("default root beside the executable", None, expected)
     # Every invocation is a new process: the loader deliberately indexes once per start.
     (mods / "contents").rename(mods / "-contents")
@@ -255,7 +255,7 @@ def routing_checks(cc, tmp, zstandard, host):
     posix = (ROOT / "host/posix/win32_posix.c").read_text(encoding="utf-8")
     src = tmp / "src"
     src.mkdir(parents=True)
-    for f in ("mods.c", "prompts.c", "texts.c"):   # (beside a hos.h of the test's: hos_log, and what the live prompts read: none
+    for f in ("mods.c", "mod_zip.c", "prompts.c", "texts.c"):   # (beside a hos.h of the test's: hos_log, and what the live prompts read: none
                                                    # here; texts.c: mods.c asks it for a path no mod and no prompt has)
         (src / f).write_bytes((host / f).read_bytes())
     (src / "hos.h").write_text("#pragma once\n#include <stddef.h>\n#include <stdint.h>\nvoid hos_log(const char *f, ...);\n"
@@ -297,6 +297,7 @@ void hos_sdl_pad_first_name(char *out, size_t cap) { if (cap) *out = 0; }
 int hos_regions(uint64_t (*out)[2], int cap) { (void)out; (void)cap; return 0; }
 int64_t hos_now_ns(void) { return 0; }
 int rx_option(int id, int otherwise) { (void)id; return otherwise; }
+const char *hos_options_file(void) { return ""; }
 void hos_mods_init(const char *image_path);
 int hos_mods_romfs(const char *rel, char *out, size_t cap);
 const char *hos_romfs_dir;
@@ -314,7 +315,7 @@ int main(int argc, char **argv) {
     exe = tmp / "fixture"
     subprocess.run([cc, "-std=gnu11", "-D_GNU_SOURCE", "-DZSTD_DISABLE_ASM", "-DZSTD_LEGACY_SUPPORT=0", "-DZSTD_MULTITHREAD=0",
                     "-I", str(ROOT / "host"), "-I", str(ROOT / "host/posix"), "-I", str(ZSTD), str(src / "mods.c"),
-                    str(src / "prompts.c"), str(src / "texts.c"), str(tmp / "posix.c"), str(tmp / "main.c"),
+                    str(src / "mod_zip.c"), str(src / "prompts.c"), str(src / "texts.c"), str(tmp / "posix.c"), str(tmp / "main.c"),
                     *(str(ZSTD / f) for f in ZSTD_SOURCES), "-o", str(exe)], check=True)
 
     documented_example_checks(exe, tmp / "documented-example")

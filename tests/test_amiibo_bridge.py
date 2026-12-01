@@ -20,12 +20,12 @@ def need(ok, msg):
         raise SystemExit("FAIL: " + msg)
 
 
-need(re.search(r"#define MKWVK_API_VERSION 28\b", api), "MKWVK_API_VERSION is not 28")
+need(re.search(r"#define MKWVK_API_VERSION 29\b", api), "MKWVK_API_VERSION is not 29")
 struct = code(between(api, "typedef struct MkwVkHost {", "} MkwVkHost;"))
 fields = [re.search(r"\(\*(\w+)\)", d).group(1) for d in struct.split(";") if "(*" in d]
-need(fields[-7:-3] == ["amiibo_status", "amiibo_select", "amiibo_touch", "amiibo_config"] and fields[-3:] == ["memory_usage", "mic_preview", "mic_level"],
-     "the amiibo, memory, and mic callbacks are not MkwVkHost's last, in order: %s" % fields[-7:])
-need(fields[-8] == "audio_output_state", "the new callbacks do not follow audio_output_state")
+need(fields[-12:-8] == ["amiibo_status", "amiibo_select", "amiibo_touch", "amiibo_config"] and fields[-8:-5] == ["memory_usage", "mic_preview", "mic_level"],
+     "the amiibo, memory, and mic callbacks are out of order: %s" % fields[-12:-5])
+need(fields[-13] == "audio_output_state", "the new callbacks do not follow audio_output_state")
 need(re.search(r"int \(\*amiibo_status\)\(void\);", struct), "amiibo_status signature")
 need(re.search(r"void \(\*amiibo_select\)\(const uint8_t \*id, const char \*name\);", struct), "amiibo_select signature")
 need(re.search(r"void \(\*amiibo_touch\)\(int on\);", struct), "amiibo_touch signature")
@@ -33,8 +33,12 @@ need(re.search(r"void \(\*amiibo_config\)\(int emulation, int random_uid, int au
 
 table = [v.strip() for v in code(between(backend, "static const MkwVkHost vk_host = {", "};")).split(",") if v.strip()]
 need(len(table) == len(fields) + 1, "vk_host's initializer and MkwVkHost differ in length")   # (+1: the version)
-need(table[-7:] == ["vk_amiibo_status", "vk_amiibo_select", "vk_amiibo_touch", "vk_amiibo_config", "host_memory_usage", "hos_mic_preview", "hos_mic_level"],
-     "vk_host does not set the amiibo, memory, and mic callbacks last, in order")
+need(table[-12:-5] == ["vk_amiibo_status", "vk_amiibo_select", "vk_amiibo_touch", "vk_amiibo_config", "host_memory_usage", "hos_mic_preview", "hos_mic_level"],
+     "vk_host does not set the amiibo, memory, and mic callbacks in order")
+
+mod_callbacks = ["mods_root", "mods_refresh", "mods_count", "mods_info", "mods_set_enabled"]
+need(fields[-5:] == mod_callbacks and table[-5:] == ["hos_" + name for name in mod_callbacks],
+     "the mods catalog callbacks do not match at the end of the host interface")
 
 sel = block(backend, "static void vk_amiibo_select(")
 need("amiibo_select(NULL)" in sel and "amiibo_select(&f)" in sel, "vk_amiibo_select: NULL id / figure calls")

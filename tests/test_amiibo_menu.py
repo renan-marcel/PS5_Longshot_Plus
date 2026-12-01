@@ -1,6 +1,6 @@
 """Game-free: the Insert menu's Amiibo tab (gpu/vk/vk_menu.cpp, the virtual amiibo reader of host/amiibo_core.c).
 
-Read from the source: the tab between Controls and Debug (TAB_AMIIBO 4, TAB_DEBUG 5, TAB_COUNT 6, the titles in order),
+Read from the source: the tab between Controls and Debug (TAB_AMIIBO 4, TAB_DEBUG 5, TAB_MODS 6, TAB_COUNT 7, the titles in order),
 its rows with their defaults (vk_menu.h), save() writing the figure by its ID (amiibo_figure_id=, not the Figure row's place)
 and menu_init reading it back, the card's status lines.
 
@@ -264,13 +264,13 @@ def main():
 
     # the tab strip
     tabs = between(menu, "enum MenuTab {", "};")
-    for name, value in (("TAB_CONTROLS", 3), ("TAB_AMIIBO", 4), ("TAB_DEBUG", 5), ("TAB_COUNT", 6)):
+    for name, value in (("TAB_CONTROLS", 3), ("TAB_AMIIBO", 4), ("TAB_DEBUG", 5), ("TAB_MODS", 6), ("TAB_COUNT", 7)):
         need(re.search(r"\b%s = %d\b" % (name, value), tabs), "MenuTab: %s is not %d" % (name, value))
     titles = re.search(r"tab_titles\[TAB_COUNT\] = \{([^}]*)\}", menu)
-    need(titles and re.findall(r'"([^"]*)"', titles.group(1)) == ["Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Debug"],
-         "the tab titles are not Graphics, Audio, Gameplay, Controls, Amiibo, Debug")
+    need(titles and re.findall(r'"([^"]*)"', titles.group(1)) == ["Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Debug", "Mods"],
+         "the tab titles are not Graphics, Audio, Gameplay, Controls, Amiibo, Debug, Mods")
     bridge = re.search(r"static const char\* const tabs\[\] = \{([^}]*)\}", menu)
-    need(bridge and re.findall(r'"([^"]*)"', bridge.group(1))[4:6] == ["amiibo", "debug"], "the control bridge's tab names")
+    need(bridge and re.findall(r'"([^"]*)"', bridge.group(1))[4:7] == ["amiibo", "debug", "mods"], "the control bridge's tab names")
 
     # the rows, in order, and their defaults
     table = between(menu, "// (longshot) Amiibo: the host's virtual amiibo reader", "    // Debug: the tools' switch")

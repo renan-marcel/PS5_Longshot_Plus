@@ -6,6 +6,7 @@
    carries Eden's shader recompiler (gpu/vk/eden, SPIR-V back end) and sirit. */
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "../render/rx_nvn.h"   /* (the NVN objects and command records: C) */
@@ -14,7 +15,8 @@
 extern "C" {
 #endif
 
-#define MKWVK_API_VERSION 28
+#define MKWVK_API_VERSION 29
+struct HosModInfo;   /* (host/mods.h: the Mods tab's catalog entry) */
 enum { HOS_OPT_CHEAT_HEARTS = 32, HOS_OPT_CHEAT_FLIGHT, HOS_OPT_CHEAT_ACTION, HOS_OPT_CHEAT_CAMERA, HOS_OPT_CHEAT_SPEED };
 /* (longshot) the Gameplay tab's Text size (host/oot_text_size.c): 0 the game's, 1 110%, 2 125%, 3 150%, 4 175% */
 enum { HOS_OPT_TEXT_SIZE = 10 };
@@ -256,6 +258,12 @@ typedef struct MkwVkHost {
     /* (version 28) Audio menu microphone preview lifecycle and live RMS level [0..1] + state (0 off, 1 active, 2 muted/unavailable) */
     void (*mic_preview)(int active);
     int (*mic_level)(float *level, int *state);
+    /* Version 29: catalog refresh and preferences for the next start. The RomFS index stays fixed. */
+    const char *(*mods_root)(void);
+    void (*mods_refresh)(void);
+    int (*mods_count)(void);
+    int (*mods_info)(int index, struct HosModInfo *out);
+    int (*mods_set_enabled)(const char *id, int enabled, char *err, size_t err_cap);
 } MkwVkHost;
 
 /* One completed temporal-upscale sample; all zero while inactive. */

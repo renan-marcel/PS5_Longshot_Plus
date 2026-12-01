@@ -25,7 +25,7 @@ def source_contracts():
     assert 'if (open_now.load()) refresh_outputs();' in tick, 'Refresh on explicit menu opening'
     assert 'r.value != &output_pick' in menu and 'audio_output_device_id=%s' in menu
     assert 'output_forced()' in menu and 'audio_output_device_name' in menu
-    assert '#define MKWVK_API_VERSION 28' in api
+    assert '#define MKWVK_API_VERSION 29' in api
     backend = (ROOT / 'host/rx_backend.c').read_text(encoding='utf-8')
     check_host_callbacks(api, backend)
     assert '#include "options_path.h"' in devices and 'hos_options_file()' in devices
@@ -57,9 +57,9 @@ def check_host_callbacks(api, backend):
     expected = {'take_text': 'host_take_text', 'options_path': 'hos_options_file',
                 'audio_output_count': 'hos_audio_output_count', 'audio_output_info': 'hos_audio_output_info',
                 'audio_output_select': 'hos_audio_output_select', 'audio_output_state': 'hos_audio_output_state'}
-    assert fields[-7:] == ['amiibo_status', 'amiibo_select', 'amiibo_touch', 'amiibo_config', 'memory_usage', 'mic_preview', 'mic_level']  # (version 28)
+    assert fields[-12:-5] == ['amiibo_status', 'amiibo_select', 'amiibo_touch', 'amiibo_config', 'memory_usage', 'mic_preview', 'mic_level']  # (version 28)
     assert len(fields) == len(table), 'Host interface/initializer lengths differ'
-    assert fields[-13:-7] == list(expected), 'Playback callbacks must follow take_text and options_path'
+    assert fields[-18:-12] == list(expected), 'Playback callbacks must follow take_text and options_path'
     for field, value in expected.items():
         assert table[fields.index(field)] == value, 'Wrong host callback slot: ' + field
 

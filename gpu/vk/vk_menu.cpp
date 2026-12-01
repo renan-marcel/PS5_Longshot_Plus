@@ -53,6 +53,7 @@
 #include "gpu_skip.h"   // (the Debug tab's GPU freeze shader and Skipped shaders rows)
 #include "../../host/hos_wide_size.h"   // (the widescreen picture's size, as host/hos_main.c works it out)
 #include "../../host/audio_output_devices.h"
+#include "../../host/mods.h"   // (HosModInfo: the Mods tab's rows)
 #include "vk_fsr3.h"      // (the Upscaler row: whether AMD FSR 3.1 runs on this GPU)
 #include "vk_fsr3fi.h"    // (the Frame generation row: whether FSR 3.1 makes the frame)
 #include "vk_fsr4.h"
@@ -104,7 +105,8 @@ enum MenuTab {
     TAB_CONTROLS = 3,
     TAB_AMIIBO = 4,  // (longshot: the virtual amiibo reader, host/amiibo_core.c)
     TAB_DEBUG = 5,   // (the OoT debug tools of #785, a tab of their own)
-    TAB_COUNT = 6,
+    TAB_MODS = 6,
+    TAB_COUNT = 7,
     TAB_MOTION = TAB_COUNT,   // (longshot: not a tab of the strip, the Motion page that the Controls tab's Motion row
                               // opens: one past the strip's tabs, so a tab added before TAB_COUNT moves it along)
     TAB_FPS_DEV = TAB_MOTION + 1,   // (longshot: not a tab either, the FPS counter's Dev lines page, from the Gameplay tab)
@@ -2142,6 +2144,7 @@ void outputs_sync() {
 }
 
 int cur_tab = TAB_GRAPHICS;
+char mods_error[256];
 int tab_selected[TAB_FPS_DEV + 1] = {};   // (and the pages' a row opens: Motion, the FPS counter's details)
 bool is_motion_row(const Row& r) { return r.tab == TAB_CONTROLS && !r.value && !strcmp(r.name, "Motion"); }
 bool is_fps_dev_row(const Row& r) { return r.tab == TAB_GAMEPLAY && !r.value && !strcmp(r.name, "FPS counter details"); }
@@ -4066,7 +4069,7 @@ const char* bug_report_hint() {
     return text.c_str();
 }
 
-const char* const tab_titles[TAB_COUNT] = {"Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Debug"};
+const char* const tab_titles[TAB_COUNT] = {"Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Debug", "Mods"};
 inline const char* tab_title(int t) { return t >= 0 && t < TAB_COUNT ? tab_titles[t] : "Settings"; }
 inline bool cheat_is_toggle(int c) { return c == 0 || c == 1 || c == 7; }
 inline bool is_mic_level_row(const Row& r) { return r.tab == TAB_AUDIO && !r.value && !r.heading && strcmp(r.name, "Microphone level") == 0; }
@@ -4219,6 +4222,56 @@ float amiibo_card(ui::Ctx& c, float x0, float x1, float y0) {
     return y1;
 }
 
+void draw_mods(ui::Ctx& c, float left, float right, float banner) {
+    const float s = c.s, top = banner + 24 * s, pitch = 48 * s, height = 40 * s;
+    const float x0 = left + 44 * s, x1 = right - 44 * s, split = x0 + (x1 - x0) * 0.5f;
+    const float bar = ui::prompt_bar_top(c);
+    const int count = host && host->mods_count ? host->mods_count() : 0;
+    const int selected = tab_selected[TAB_MODS];
+    HosModInfo current{};
+    const bool has_selection = count && host->mods_info(selected, &current);
+    const bool toggle = has_selection && (current.status == HOS_MOD_OK || current.saved_enabled);
+    marquee_max = 0;
+    if (!count) {
+        const char* root = host && host->mods_root ? host->mods_root() : "";
+        ui::text(c, c.f.strong, 20 * s, ImVec2(x0, top), ui::kInk, "Copy ZIP files to the mods folder:");
+        ui::para(c, c.f.body, 18 * s, ImVec2(x0, top + 34 * s), ui::kSoft, root, x1 - x0);
+    } else {
+        const float bottom = bar - 92 * s;
+        int shown = 0;
+        const float first = scroll_rows(TAB_MODS, count, selected, top, bottom, pitch, &shown);
+        scroll_bar(c, left + 20 * s, top, top + shown * pitch - (pitch - height), count, shown, first);
+        c.d->PushClipRect(ImVec2(left, top - 8 * s), ImVec2(right, bottom + 8 * s));
+        for (int i = std::max(0, (int)first - 1); i < count; i++) {
+            const float y = top + (i - first) * pitch;
+            if (y > bottom + 8 * s) break;
+            if (y + height < top - 8 * s) continue;
+            HosModInfo mod{};
+            if (!host->mods_info(i, &mod)) continue;
+            const bool valid = mod.status == HOS_MOD_OK;
+            const bool pending_restart = mod.saved_enabled != mod.loaded_enabled;
+            std::string state = i18n::tr(valid ? (mod.saved_enabled ? "Enabled" : "Disabled") :
+                                             (mod.status == HOS_MOD_INCOMPATIBLE ? "Incompatible" : "Invalid"));
+            if (valid && pending_restart) state += std::string(" \xc2\xb7 ") + i18n::tr("Restart to apply");
+            name_cell(c, ImVec2(x0, y), ImVec2(split, y + height), mod.name, i == selected, pending_restart);
+            choice_cell(c, ImVec2(split, y), ImVec2(x1, y + height), state, i == selected, false, false, !valid);
+            hits.add(x0, std::max(y, top - 8 * s), x1, std::min(y + height, bottom + 8 * s),
+                     menu_hit::kRow, i, split, x1);
+        }
+        c.d->PopClipRect();
+        if (has_selection) {
+            ui::text(c, c.f.body, 16 * s, ImVec2(x0, bottom + 18 * s), ui::kSoft,
+                     fit(c, c.f.body, 16 * s, x1 - x0, current.id, false).c_str());
+            const std::string detail = mods_error[0] ?
+                std::string(i18n::tr("Could not save mod preference")) + " (" + mods_error + ")" : current.reason;
+            if (!detail.empty()) ui::para(c, c.f.body, 16 * s, ImVec2(x0, bottom + 42 * s), ui::kInk, detail.c_str(), x1 - x0);
+        }
+    }
+    ui::Prompt prompts[] = {{ui::kTabs, "Tabs"}, {ui::kBack, "Close"},
+                            {ui::kUpDown, "Choose"}, {ui::kConfirm, "Toggle"}};
+    ui::prompt_bar(c, prompts, toggle ? 4 : count ? 3 : 2);
+}
+
 void draw_options(ui::Ctx& c) {
     const float s = c.s, hh = banner_h(c);
     ui::banner(c, hh);
@@ -4279,6 +4332,11 @@ void draw_options(ui::Ctx& c) {
     float cx0, cx1, hx0, hx1;
     bool narrow;
     columns(c, &cx0, &cx1, &hx0, &hx1, &narrow);
+    if (cur_tab == TAB_MODS) {
+        column(c, cx0, hx1, hh);
+        draw_mods(c, cx0, hx1, hh);
+        return;
+    }
     column(c, cx0, cx1, hh);
     const int count = tab_row_count(cur_tab), sel = tab_selected[cur_tab];
     const Row& selr = rows[tab_row_to_global(cur_tab, sel)];
@@ -6109,7 +6167,7 @@ void menu_option_set(int id, int value) {
 // its own thread: menu_mu keeps them apart from menu_tick (the present's thread) and from menu_option_set (the game's)
 bool bridge_row(int i) { return rows[i].value && !rows[i].heading && rows[i].cheat < 0 && row_shown(i); }
 void bridge_fill(int i, MkwVkSetting* out) {
-    static const char* const tabs[] = {"graphics", "audio", "gameplay", "controls", "amiibo", "debug", "motion", "gameplay", "controls"};
+    static const char* const tabs[] = {"graphics", "audio", "gameplay", "controls", "amiibo", "debug", "mods", "motion", "gameplay", "controls"};
     static_assert(sizeof tabs / sizeof tabs[0] == TAB_PAGE + 1, "a name for each MenuTab");
     const Row& r = rows[i];
     *out = MkwVkSetting{};
@@ -6629,6 +6687,10 @@ void menu_tick() {
         if (open_now.load()) dlss_probe(), fsr4_probe(), xess_probe();   // (whether the Upscaler row can offer DLSS, FSR and XeSS: asked once)
         if (open_now.load()) refresh_mics();   // (the microphones as they are now)
         if (open_now.load()) refresh_outputs();
+        if (open_now.load() && cur_tab == TAB_MODS && host && host->mods_refresh) {
+            host->mods_refresh();
+            mods_error[0] = 0;
+        }
     }
     if (open_now.load() && debug_warning) {
         if (press[3] || press[4]) debug_warning_choice = 1 - debug_warning_choice, changed = true;
@@ -6839,6 +6901,7 @@ void menu_tick() {
             if (teleport_choice != was) teleport_follow = true, changed = true;
         }
     } else if (open_now.load()) {
+        const int previous_tab = cur_tab;
         if (mouse) {   // (the mouse: see the top of this file)
             const menu_hit::Hit hit = hits.at((float)mx, (float)my);
             const int ht = hit.part == menu_hit::kTab ? hit.index : hit.part == menu_hit::kTabPrev ? TAB_COUNT
@@ -6861,6 +6924,7 @@ void menu_tick() {
                 // is, with its row of context, the top row slid down under a cursor that stayed put, and the next click took
                 // the row above: picking the Upscaler changed the Output resolution, and the menu asked to restart)
                 sel = hit.index, scrolled_to[cur_tab] = sel, changed = true;
+                if (cur_tab == TAB_MODS) mods_error[0] = 0;
             }
             if ((ptr.pressed & HOS_MOUSE_LEFT) && drag_row < 0) {
                 if (hit.part == menu_hit::kTabPrev) tab_left = true;
@@ -6872,6 +6936,8 @@ void menu_tick() {
                     const int v = menu_hit::slider_value(hit.permille, d.lo, d.hi, d.step);
                     if (v != *d.value) set_row(d, v, v > *d.value ? 1 : -1, false);
                     changed = true;
+                } else if (hit.part == menu_hit::kRow && cur_tab == TAB_MODS) {
+                    press[7] = true;
                 } else if (hit.part == menu_hit::kRow) {
                     Row& d = rows[tab_row_to_global(cur_tab, hit.index)];
                     if (!d.value && d.cheat >= 0 && (cheat_chooses(d.cheat) || age_shown(d.cheat) || d.cheat <= 1 || d.cheat == 7) &&
@@ -6894,7 +6960,7 @@ void menu_tick() {
         if (tune_down && (press[12] || tab_left || tab_right || press[1] || press[2] || press[3] || press[4] || press[5] || press[7] || ptr.pressed))
             tune_cancelled = true;
         const bool tune_toggle = tune_release || pad(HOS_PAD_WEST);
-        if (tune_toggle && listening == 0) tune_mode = !tune_mode, changed = true;
+        if (tune_toggle && listening == 0 && cur_tab != TAB_MODS) tune_mode = !tune_mode, changed = true;
         if (press[5] && cur_tab == TAB_MOTION) cur_tab = TAB_CONTROLS, press[5] = false, changed = true;   // (back)
         if (press[5] && cur_tab == TAB_FPS_DEV) cur_tab = TAB_GAMEPLAY, press[5] = false, changed = true;   // (back)
         if (press[5] && pending) pending = nullptr, changed = true;   // (a Restart or Quit waiting for its second press: cancelled)
@@ -6907,67 +6973,96 @@ void menu_tick() {
         if ((tab_left || tab_right) && cur_tab == TAB_FPS_DEV) cur_tab = TAB_GAMEPLAY;
         if (tab_left) cur_tab = (cur_tab + TAB_COUNT - 1) % TAB_COUNT, changed = true;
         else if (tab_right) cur_tab = (cur_tab + 1) % TAB_COUNT, changed = true;
-        const int tab_count = tab_row_count(cur_tab);
-        int& selected = tab_selected[cur_tab];
-        if (selected >= tab_count) selected = tab_count - 1;   // (a row gone since: the debug tools turned off, HDR turned off: row_shown)
-        auto heading_at = [&](int k) { return rows[tab_row_to_global(cur_tab, k)].heading; };   // (stepped over)
-        if (heading_at(selected)) selected = (selected + 1) % tab_count;
-        if (cur_tab == TAB_DEBUG && (press[1] || press[2])) {   // (the Debug tab: in its layout's order, debug_rows)
-            selected = debug_step(selected, press[2] ? 1 : -1);
-            changed = true;
-        } else {
-            if (press[1]) {
-                do selected = (selected + tab_count - 1) % tab_count;
-                while (heading_at(selected));
-                changed = true;
-            }
-            if (press[2]) {
-                do selected = (selected + 1) % tab_count;
-                while (heading_at(selected));
-                changed = true;
-            }
-        }
-        Row& r = rows[tab_row_to_global(cur_tab, selected)];
-        const bool confirm_selected = &r == &rows[kQuitRow] || &r == &rows[kRestartRow];
-        if (pending && (pending != &r || !mine)) pending = nullptr, changed = true;
-        if (press[7] && confirm_selected) {
-            if (mine && !press[5]) {
-                if (pending != &r) {
-                    pending = &r, changed = true;
-                } else {   // (as Restart now: saved first, as the window's own close does not force the pipeline cache)
-                    save();
-                    pipeline_cache_save(true);
-                    pending = nullptr;
-                    if (&r == &rows[kRestartRow]) {   // (the restart question's Restart now: the window closes, then the game starts again)
-                        logf("menu: restart");
-                        open_now = false, changed = true;
-                        if (const HWND window = app_window()) PostMessageA(window, WM_APP + 9, 0, 0);
-                    } else if (const HWND window = app_window()) {
-                        PostMessageA(window, WM_CLOSE, 0, 0);
+        if (cur_tab == TAB_MODS) {
+            tune_mode = false;
+            pending = nullptr;
+            if (open_now.load() && host && host->mods_refresh) {
+                if (previous_tab != TAB_MODS) {
+                    host->mods_refresh();
+                    mods_error[0] = 0;
+                }
+                const int count = host->mods_count();
+                int& selected = tab_selected[TAB_MODS];
+                selected = std::clamp(selected, 0, std::max(0, count - 1));
+                const int step = press[2] - press[1];
+                if (count && step) {
+                    selected = (selected + step + count) % count;
+                    mods_error[0] = 0;
+                    changed = true;
+                }
+                if (count && (press[7] || press[3] || press[4]) && !press[5]) {
+                    HosModInfo mod{};
+                    if (host->mods_info(selected, &mod)) {
+                        const int want = press[7] ? !mod.saved_enabled : press[4];
+                        if (want != mod.saved_enabled && (mod.status == HOS_MOD_OK || !want))
+                            host->mods_set_enabled(mod.id, want, mods_error, sizeof mods_error);
+                        changed = true;
                     }
                 }
             }
-        } else if (r.cheat >= 0) cheat_press(r.cheat, press, changed);   // (a debug tool: on the Debug tab itself)
-        else if (press[7] && is_motion_row(r)) cur_tab = TAB_MOTION, tab_selected[TAB_MOTION] = 0, press[7] = false, changed = true;
-        else if (press[7] && is_fps_dev_row(r)) cur_tab = TAB_FPS_DEV, tab_selected[TAB_FPS_DEV] = 0, press[7] = false, changed = true;
-        else if (press[7] && is_share_row(r)) share_pipeline_list(), press[7] = false, changed = true;
-        else if (press[7] && is_laptop_row(r)) weak_laptop_apply(), press[7] = false, changed = true;
-        else if (press[7] && is_freeze_row(r)) {   // (the shader the GPU last stopped on: left out from now on, and saved)
-            const uint64_t key = freeze_suspect().key;   // (one the build leaves out already is not added to the ini)
-            if (freeze_suspect().found && !gpu_skip::contains(key) && gpu_skip::add(key)) save();
-            press[7] = false, changed = true;
-        } else if (press[7] && is_skipped_row(r)) {   // (every one drawn again)
-            if (gpu_skip::total()) gpu_skip::restore_all(), save();   // (the builder's too, until the next start)
-            press[7] = false, changed = true;
-        }
-        else if (press[7] && &r == &rows[kBugReportRow]) bug_report_save(), press[7] = false, changed = true;
-        else if (press[7] && amiibo_press(r)) press[7] = false, changed = true;   // (Surprise me, Touch / Remove)
-        else if (const FieldRow* f = press[7] ? field_row(r) : nullptr) edit_start(*f->field, f->apply), changed = true;   // (longshot)
-        else if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = menu_hit::kCtlPrimary, changed = true;
-        if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or A, as Right)
-            if (press[7]) press[4] = true;
-            set_row(r, *r.value + (press[4] ? r.step : -r.step), press[4] ? 1 : -1);
-            changed = true;
+        } else {
+            const int tab_count = tab_row_count(cur_tab);
+            int& selected = tab_selected[cur_tab];
+            if (selected >= tab_count) selected = tab_count - 1;   // (a row gone since: the debug tools turned off, HDR turned off: row_shown)
+            auto heading_at = [&](int k) { return rows[tab_row_to_global(cur_tab, k)].heading; };   // (stepped over)
+            if (heading_at(selected)) selected = (selected + 1) % tab_count;
+            if (cur_tab == TAB_DEBUG && (press[1] || press[2])) {   // (the Debug tab: in its layout's order, debug_rows)
+                selected = debug_step(selected, press[2] ? 1 : -1);
+                changed = true;
+            } else {
+                if (press[1]) {
+                    do selected = (selected + tab_count - 1) % tab_count;
+                    while (heading_at(selected));
+                    changed = true;
+                }
+                if (press[2]) {
+                    do selected = (selected + 1) % tab_count;
+                    while (heading_at(selected));
+                    changed = true;
+                }
+            }
+            Row& r = rows[tab_row_to_global(cur_tab, selected)];
+            const bool confirm_selected = &r == &rows[kQuitRow] || &r == &rows[kRestartRow];
+            if (pending && (pending != &r || !mine)) pending = nullptr, changed = true;
+            if (press[7] && confirm_selected) {
+                if (mine && !press[5]) {
+                    if (pending != &r) {
+                        pending = &r, changed = true;
+                    } else {   // (as Restart now: saved first, as the window's own close does not force the pipeline cache)
+                        save();
+                        pipeline_cache_save(true);
+                        pending = nullptr;
+                        if (&r == &rows[kRestartRow]) {   // (the restart question's Restart now: the window closes, then the game starts again)
+                            logf("menu: restart");
+                            open_now = false, changed = true;
+                            if (const HWND window = app_window()) PostMessageA(window, WM_APP + 9, 0, 0);
+                        } else if (const HWND window = app_window()) {
+                            PostMessageA(window, WM_CLOSE, 0, 0);
+                        }
+                    }
+                }
+            } else if (r.cheat >= 0) cheat_press(r.cheat, press, changed);   // (a debug tool: on the Debug tab itself)
+            else if (press[7] && is_motion_row(r)) cur_tab = TAB_MOTION, tab_selected[TAB_MOTION] = 0, press[7] = false, changed = true;
+            else if (press[7] && is_fps_dev_row(r)) cur_tab = TAB_FPS_DEV, tab_selected[TAB_FPS_DEV] = 0, press[7] = false, changed = true;
+            else if (press[7] && is_share_row(r)) share_pipeline_list(), press[7] = false, changed = true;
+            else if (press[7] && is_laptop_row(r)) weak_laptop_apply(), press[7] = false, changed = true;
+            else if (press[7] && is_freeze_row(r)) {   // (the shader the GPU last stopped on: left out from now on, and saved)
+                const uint64_t key = freeze_suspect().key;   // (one the build leaves out already is not added to the ini)
+                if (freeze_suspect().found && !gpu_skip::contains(key) && gpu_skip::add(key)) save();
+                press[7] = false, changed = true;
+            } else if (press[7] && is_skipped_row(r)) {   // (every one drawn again)
+                if (gpu_skip::total()) gpu_skip::restore_all(), save();   // (the builder's too, until the next start)
+                press[7] = false, changed = true;
+            }
+            else if (press[7] && &r == &rows[kBugReportRow]) bug_report_save(), press[7] = false, changed = true;
+            else if (press[7] && amiibo_press(r)) press[7] = false, changed = true;   // (Surprise me, Touch / Remove)
+            else if (const FieldRow* f = press[7] ? field_row(r) : nullptr) edit_start(*f->field, f->apply), changed = true;   // (longshot)
+            else if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = menu_hit::kCtlPrimary, changed = true;
+            if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or A, as Right)
+                if (press[7]) press[4] = true;
+                set_row(r, *r.value + (press[4] ? r.step : -r.step), press[4] ? 1 : -1);
+                changed = true;
+            }
         }
         const int64_t now = prof_now();
         if (changed) {   // (a new row or value: its name from the start, after a rest)

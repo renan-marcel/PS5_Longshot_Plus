@@ -2,6 +2,7 @@
    executable, the only renderer. Loaded at rx_start, before any other rx_* call; a DLL that is missing or finds no usable
    Vulkan device leaves the wgr_* stand-ins in place (host/rx_nowgpu.c, host/posix/linux_stubs.c: once the WebGPU
    renderer's functions, gpu/render, which is built no more), and nothing is drawn (logged). */
+#include "mods.h"
 #include "hos.h"
 #include <stdlib.h>
 #include <string.h>
@@ -298,6 +299,7 @@ static const MkwVkHost vk_host = {
     hos_audio_output_count, hos_audio_output_info, hos_audio_output_select, hos_audio_output_state,
     vk_amiibo_status, vk_amiibo_select, vk_amiibo_touch, vk_amiibo_config, host_memory_usage,
     hos_mic_preview, hos_mic_level,
+    hos_mods_root, hos_mods_refresh, hos_mods_count, hos_mods_info, hos_mods_set_enabled,
 };
 
 static const MkwVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
