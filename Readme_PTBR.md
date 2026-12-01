@@ -331,6 +331,8 @@ próprias pastas.
 - **NotRexed e os colaboradores do Hookshot**: o Hookshot e as ferramentas a64-kit.
 - **HeydeMoura**: o port para PS5 (`PS5_Vulkan`, RADV no PS5) e o builder multiplataforma.
 - **groovy2312**: o PS5 Longshot Plus, do qual este repositório é um fork.
+- **[renan-marcel](https://github.com/renan-marcel)**: mantenedor deste fork: mods em `.zip` e a aba Mods, o microfone do
+  DualSense, os amiibo virtuais, a gestão de memória no PS5 e a release v0.3.40-plus.
 - **Eden** e **Eglantine** (recompilador de shaders), **suyu** (decodificadores gráficos, tradutor AArch64), **Mesa**
   (RADV, NAK), **[EvilBoyce](https://github.com/evilmfkr/Hookshot)**, **[Lichii](https://github.com/zortos293/Lichii)**,
   **[nxnative](https://github.com/seedds/nxnative)**, **[llvm-mingw](https://github.com/mstorsjo/llvm-mingw)**,
