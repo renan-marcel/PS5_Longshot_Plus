@@ -46,7 +46,7 @@ progress already saved with it.
   listings. In folder mods, directory links are skipped and existing file links are still supported.
 
 The loader extracts active ZIPs in blocks to `cache/mods-v1/` beside the title, outside the mods folder.
-It supports Store and Deflate and checks entry paths, expanded sizes and CRCs before publishing an
+It supports Store and Deflate (inflated with zlib, `third_party/zlib`) and checks entry paths, expanded sizes and CRCs before publishing an
 extraction. Limits are 16,384 entries, 32 directory levels, 512 MiB per file, 2 GiB of expanded RomFS
 data and 3 GiB per ZIP. Encrypted, split and ZIP64 archives are unsupported. Archives with unsafe paths,
 links, colliding names, ambiguous RomFS roots or damaged contents show a reason. Damage in a compressed

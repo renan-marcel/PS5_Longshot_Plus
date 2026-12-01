@@ -14,7 +14,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from srccut import block
-from test_mods_size_table import POSIX_PIECES
+from test_mods_size_table import POSIX_PIECES, ZLIB, ZLIB_SOURCES
 from test_pak_romfs import make
 
 RUN_ALL_SKIP = {"windows": "Uses the POSIX filesystem shim and file-size limit"}
@@ -157,9 +157,9 @@ int main(int argc, char **argv) {
     exe = work / "fixture"
     subprocess.run([cc, "-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined",
                     "-fno-sanitize-recover=undefined", "-no-pie", "-pthread",
-                    "-I", str(source), "-I", str(source / "posix"), "-I", str(source / "ps5"),
+                    "-I", str(source), "-I", str(source / "posix"), "-I", str(source / "ps5"), "-I", str(ZLIB),
                     str(work / "fixture.c"), str(work / "mods.c"), str(work / "mod_zip.c"),
-                    str(source / "ps5/pak_romfs.c"), "-o", str(exe)], check=True)
+                    str(source / "ps5/pak_romfs.c"), *(str(ZLIB / f) for f in ZLIB_SOURCES), "-o", str(exe)], check=True)
     return exe
 
 

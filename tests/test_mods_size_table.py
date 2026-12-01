@@ -39,6 +39,8 @@ ZSTD = ROOT / "third_party/zstd/lib"
 ZSTD_SOURCES = ["common/debug.c", "common/entropy_common.c", "common/error_private.c", "common/fse_decompress.c",
                 "common/xxhash.c", "common/zstd_common.c", "decompress/huf_decompress.c", "decompress/zstd_ddict.c",
                 "decompress/zstd_decompress.c", "decompress/zstd_decompress_block.c"]
+ZLIB = ROOT / "third_party/zlib"   # (host/mod_zip.c inflates with it: nx2/build.py ZLIB_SOURCES)
+ZLIB_SOURCES = ["adler32.c", "crc32.c", "inffast.c", "inflate.c", "inftrees.c", "zutil.c"]
 
 
 def check(cond, what):
@@ -314,9 +316,10 @@ int main(int argc, char **argv) {
 ''', encoding="utf-8")
     exe = tmp / "fixture"
     subprocess.run([cc, "-std=gnu11", "-D_GNU_SOURCE", "-DZSTD_DISABLE_ASM", "-DZSTD_LEGACY_SUPPORT=0", "-DZSTD_MULTITHREAD=0",
-                    "-I", str(ROOT / "host"), "-I", str(ROOT / "host/posix"), "-I", str(ZSTD), str(src / "mods.c"),
+                    "-I", str(ROOT / "host"), "-I", str(ROOT / "host/posix"), "-I", str(ZSTD), "-I", str(ZLIB), str(src / "mods.c"),
                     str(src / "mod_zip.c"), str(src / "prompts.c"), str(src / "texts.c"), str(tmp / "posix.c"), str(tmp / "main.c"),
-                    *(str(ZSTD / f) for f in ZSTD_SOURCES), "-o", str(exe)], check=True)
+                    *(str(ZSTD / f) for f in ZSTD_SOURCES), *(str(ZLIB / f) for f in ZLIB_SOURCES), "-o", str(exe)],
+                   check=True)
 
     documented_example_checks(exe, tmp / "documented-example")
 

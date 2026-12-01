@@ -1,6 +1,8 @@
-/* Self-contained ZIP reader and Store/Deflate extractor for RomFS mods (host/mod_zip.h).
-   Supports Store (method 0) and Deflate (method 8, RFC 1951) with streaming CRC32 verification. */
+/* ZIP reader and Store/Deflate extractor for RomFS mods (host/mod_zip.h).
+   Store (method 0) is copied; Deflate (method 8) is inflated with zlib (third_party/zlib). Every file's CRC-32 is checked
+   while it is written. */
 #include "mod_zip.h"
+#include "zlib.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -34,22 +36,11 @@ static int ci_eq_n(const char *a, const char *b, size_t n) {
     return 1;
 }
 
-/* ---- CRC32 (IEEE 802.3) ---- */
-static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
-    static uint32_t table[256];
-    static int ready = 0;
-    if (!ready) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            table[i] = c;
-        }
-        ready = 1;
-    }
-    crc ^= 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; i++) crc = table[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFFu;
-}
+/* ZIP metadata is bounded separately from the streamed file data. */
+#define ZIP_PATH_MAX 1024
+#define ZIP_CENTRAL_MAX (16u * 1024u * 1024u)
+#define ZIP_ARCHIVE_MAX (3ull * 1024ull * 1024ull * 1024ull)
+#define ZIP_BLOCK 32768
 
 /* ---- Portable UTF-8 directory creation ---- */
 static int zip_mkdir_one(const char *path) {
@@ -88,267 +79,51 @@ static FILE *zip_fopen(const char *path, const char *mode) {
 #endif
 }
 
-/* ---- RFC 1951 Streaming Deflate Decoder ---- */
-typedef struct {
-    FILE *in;
-    uint64_t comp_rem;
-    uint8_t inbuf[16384];
-    size_t in_pos, in_len;
-    uint32_t bit_buf;
-    int bit_cnt;
-
-    FILE *out;
-    uint32_t crc;
-    uint64_t out_total;
-    uint64_t out_limit;
-    uint8_t win[32768];
-    size_t win_pos;
-    int io_err;
-} Inflate;
-
-typedef struct {
-    uint16_t counts[16];
-    uint16_t symbols[320];
-} HuffTable;
-
-static int inf_fill(Inflate *z) {
-    if (!z->comp_rem) return 0;
-    size_t want = z->comp_rem < sizeof z->inbuf ? (size_t)z->comp_rem : sizeof z->inbuf;
-    size_t got = fread(z->inbuf, 1, want, z->in);
-    if (!got) return 0;
-    z->in_pos = 0;
-    z->in_len = got;
-    z->comp_rem -= got;
-    return 1;
-}
-
-static int inf_need_bits(Inflate *z, int n) {
-    while (z->bit_cnt < n) {
-        if (z->in_pos >= z->in_len && !inf_fill(z)) return 0;
-        z->bit_buf |= (uint32_t)z->inbuf[z->in_pos++] << z->bit_cnt;
-        z->bit_cnt += 8;
-    }
-    return 1;
-}
-
-static uint32_t inf_bits(Inflate *z, int n, int *ok) {
-    if (!n) return 0;
-    if (!inf_need_bits(z, n)) { *ok = 0; return 0; }
-    uint32_t v = z->bit_buf & ((1u << n) - 1u);
-    z->bit_buf >>= n;
-    z->bit_cnt -= n;
-    return v;
-}
-
-static void inf_align(Inflate *z) {
-    int drop = z->bit_cnt & 7;
-    z->bit_buf >>= drop;
-    z->bit_cnt -= drop;
-}
-
-static int inf_flush_win(Inflate *z, size_t n) {
-    if (!n) return 1;
-    if (z->out_total + n > z->out_limit) return 0;
-    z->crc = crc32_update(z->crc, z->win, n);
-    if (fwrite(z->win, 1, n, z->out) != n) {
-        z->io_err = 1;
-        return 0;
-    }
-    z->out_total += n;
-    return 1;
-}
-
-static int inf_emit(Inflate *z, uint8_t b) {
-    if (z->out_total + z->win_pos >= z->out_limit) return 0;
-    z->win[z->win_pos++] = b;
-    if (z->win_pos == sizeof z->win) {
-        if (!inf_flush_win(z, sizeof z->win)) return 0;
-        z->win_pos = 0;
-    }
-    return 1;
-}
-
-static int huff_build(HuffTable *t, const uint8_t *lens, int nsyms) {
-    uint16_t offs[16];
-    memset(t->counts, 0, sizeof t->counts);
-    for (int i = 0; i < nsyms; i++) {
-        if (lens[i] > 15) return 0;
-        t->counts[lens[i]]++;
-    }
-    int left = 1;
-    for (int len = 1; len <= 15; len++) {
-        left <<= 1;
-        left -= t->counts[len];
-        if (left < 0) return 0;
-    }
-    offs[1] = 0;
-    for (int len = 1; len < 15; len++) offs[len + 1] = (uint16_t)(offs[len] + t->counts[len]);
-    for (int sym = 0; sym < nsyms; sym++) {
-        if (lens[sym]) t->symbols[offs[lens[sym]]++] = (uint16_t)sym;
-    }
-    return 1;
-}
-
-static int huff_decode(Inflate *z, const HuffTable *t, int *ok) {
-    int code = 0, first = 0, index = 0;
-    for (int len = 1; len <= 15; len++) {
-        if (!inf_need_bits(z, 1)) { *ok = 0; return -1; }
-        code |= (int)(z->bit_buf & 1u);
-        z->bit_buf >>= 1;
-        z->bit_cnt--;
-        int count = t->counts[len];
-        if (code >= first && code - first < count) return t->symbols[index + (code - first)];
-        index += count;
-        first += count;
-        first <<= 1;
-        code <<= 1;
-    }
-    *ok = 0;
-    return -1;
-}
-
-static int inf_decode_block(Inflate *z, const HuffTable *lit, const HuffTable *dist) {
-    static const uint16_t len_base[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-    };
-    static const uint8_t len_extra[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-    };
-    static const uint16_t dist_base[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    };
-    static const uint8_t dist_extra[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    };
-    int ok = 1;
-    for (;;) {
-        int sym = huff_decode(z, lit, &ok);
-        if (!ok || sym < 0) return 0;
-        if (sym < 256) {
-            if (!inf_emit(z, (uint8_t)sym)) return 0;
-        } else if (sym == 256) {
-            return 1;
-        } else {
-            int lidx = sym - 257;
-            if (lidx >= 29) return 0;
-            uint32_t length = len_base[lidx] + inf_bits(z, len_extra[lidx], &ok);
-            if (!ok) return 0;
-            int dsym = huff_decode(z, dist, &ok);
-            if (!ok || dsym < 0 || dsym >= 30) return 0;
-            uint32_t distance = dist_base[dsym] + inf_bits(z, dist_extra[dsym], &ok);
-            if (!ok || distance == 0 || distance > 32768u || distance > z->out_total + z->win_pos) return 0;
-            for (uint32_t i = 0; i < length; i++) {
-                size_t src = (z->win_pos - distance) & 32767u;
-                if (!inf_emit(z, z->win[src])) return 0;
-            }
-        }
-    }
-}
-
+/* A raw Deflate stream of comp_size bytes at in's position, inflated in blocks of ZIP_BLOCK: it must end exactly at
+   its last compressed byte, give expected_uncomp bytes (no more is ever written) and match expected_crc. out is NULL
+   for a directory entry, which must inflate to nothing. *io_err is set when writing out failed. */
 static int inflate_stream(FILE *in, uint64_t comp_size, FILE *out, uint64_t expected_uncomp, uint32_t expected_crc,
                           int *io_err) {
-    Inflate *z = (Inflate *)calloc(1, sizeof *z);
-    if (!z) return 0;
-    z->in = in;
-    z->comp_rem = comp_size;
-    z->out = out;
-    z->out_limit = expected_uncomp;
-
-    int ok = 1;
-    int last = 0;
-    while (!last) {
-        last = (int)inf_bits(z, 1, &ok);
-        uint32_t btype = inf_bits(z, 2, &ok);
-        if (!ok) { ok = 0; break; }
-        if (btype == 0) {
-            inf_align(z);
-            uint8_t hdr[4];
-            for (int i = 0; i < 4; i++) hdr[i] = (uint8_t)inf_bits(z, 8, &ok);
-            if (!ok) { ok = 0; break; }
-            uint16_t len = rd16(hdr), nlen = rd16(hdr + 2);
-            if ((unsigned)len + nlen != 0xffffu) { ok = 0; break; }
-            for (uint16_t i = 0; i < len; i++) {
-                uint8_t b = (uint8_t)inf_bits(z, 8, &ok);
-                if (!ok || !inf_emit(z, b)) { ok = 0; break; }
-            }
-            if (!ok) break;
-        } else if (btype == 1) {
-            uint8_t ll[288], dl[32];
-            for (int i = 0; i <= 143; i++) ll[i] = 8;
-            for (int i = 144; i <= 255; i++) ll[i] = 9;
-            for (int i = 256; i <= 279; i++) ll[i] = 7;
-            for (int i = 280; i <= 287; i++) ll[i] = 8;
-            memset(dl, 5, sizeof dl);
-            HuffTable lit, dist;
-            if (!huff_build(&lit, ll, 288) || !huff_build(&dist, dl, 32) || !inf_decode_block(z, &lit, &dist)) {
-                ok = 0;
-                break;
-            }
-        } else if (btype == 2) {
-            static const uint8_t cl_order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
-            int hlit = (int)inf_bits(z, 5, &ok) + 257;
-            int hdist = (int)inf_bits(z, 5, &ok) + 1;
-            int hclen = (int)inf_bits(z, 4, &ok) + 4;
-            if (!ok || hlit > 286) { ok = 0; break; }
-            uint8_t cl_lens[19];
-            memset(cl_lens, 0, sizeof cl_lens);
-            for (int i = 0; i < hclen; i++) cl_lens[cl_order[i]] = (uint8_t)inf_bits(z, 3, &ok);
-            if (!ok) { ok = 0; break; }
-            HuffTable cl_tab;
-            if (!huff_build(&cl_tab, cl_lens, 19)) { ok = 0; break; }
-            uint8_t lens[320];
-            int total = hlit + hdist;
-            int idx = 0;
-            while (idx < total) {
-                int sym = huff_decode(z, &cl_tab, &ok);
-                if (!ok || sym < 0) { ok = 0; break; }
-                if (sym < 16) {
-                    lens[idx++] = (uint8_t)sym;
-                } else {
-                    int rep = 0;
-                    uint8_t val = 0;
-                    if (sym == 16) {
-                        if (idx == 0) { ok = 0; break; }
-                        val = lens[idx - 1];
-                        rep = 3 + (int)inf_bits(z, 2, &ok);
-                    } else if (sym == 17) {
-                        rep = 3 + (int)inf_bits(z, 3, &ok);
-                    } else {
-                        rep = 11 + (int)inf_bits(z, 7, &ok);
-                    }
-                    if (!ok || idx + rep > total) { ok = 0; break; }
-                    while (rep--) lens[idx++] = val;
-                }
-            }
-            if (!ok) break;
-            HuffTable lit, dist;
-            if (!lens[256] || !huff_build(&lit, lens, hlit) || !huff_build(&dist, lens + hlit, hdist) ||
-                !inf_decode_block(z, &lit, &dist)) {
-                ok = 0;
-                break;
-            }
-        } else {
+    uint8_t *buf = (uint8_t *)malloc(2 * ZIP_BLOCK);
+    if (!buf) return 0;
+    uint8_t *const inbuf = buf, *const outbuf = buf + ZIP_BLOCK;
+    z_stream z;
+    memset(&z, 0, sizeof z);
+    if (inflateInit2(&z, -MAX_WBITS) != Z_OK) {
+        free(buf);
+        return 0;
+    }
+    uint64_t left = comp_size, total = 0;
+    uLong crc = crc32(0L, Z_NULL, 0);
+    int rc = Z_OK, ok = 1;
+    while (rc != Z_STREAM_END) {
+        if (!z.avail_in && left) {
+            const size_t want = left < ZIP_BLOCK ? (size_t)left : ZIP_BLOCK;
+            if (fread(inbuf, 1, want, in) != want) { ok = 0; break; }
+            z.next_in = inbuf;
+            z.avail_in = (uInt)want;
+            left -= want;
+        }
+        z.next_out = outbuf;
+        z.avail_out = ZIP_BLOCK;
+        rc = inflate(&z, Z_NO_FLUSH);   /* (Z_BUF_ERROR: no progress possible, the stream is cut short) */
+        if (rc != Z_OK && rc != Z_STREAM_END) { ok = 0; break; }
+        const size_t n = ZIP_BLOCK - z.avail_out;
+        if (!n) continue;
+        if (!out || total + n > expected_uncomp) { ok = 0; break; }
+        crc = crc32(crc, outbuf, (uInt)n);
+        if (fwrite(outbuf, 1, n, out) != n) {
+            if (io_err) *io_err = 1;
             ok = 0;
             break;
         }
+        total += n;
     }
-
-    if (ok && z->win_pos > 0 && !inf_flush_win(z, z->win_pos)) ok = 0;
-    if (ok && (z->comp_rem || z->in_pos != z->in_len || z->out_total != expected_uncomp || z->crc != expected_crc)) ok = 0;
-    if (io_err) *io_err = z->io_err;
-    free(z);
+    ok = ok && rc == Z_STREAM_END && !left && !z.avail_in && total == expected_uncomp && (uint32_t)crc == expected_crc;
+    inflateEnd(&z);
+    free(buf);
     return ok;
 }
-
-/* ZIP metadata is bounded separately from the streamed file data. */
-#define ZIP_PATH_MAX 1024
-#define ZIP_CENTRAL_MAX (16u * 1024u * 1024u)
-#define ZIP_ARCHIVE_MAX (3ull * 1024ull * 1024ull * 1024ull)
-#define ZIP_BLOCK 32768
 
 typedef struct {
     char *path;
@@ -599,7 +374,7 @@ static int store_stream(FILE *in, const ZipEntry *entry, FILE *out, uint8_t *buf
     for (uint32_t left = entry->size; left;) {
         size_t n = left < ZIP_BLOCK ? left : ZIP_BLOCK;
         if (fread(buf, 1, n, in) != n) return 0;
-        crc = crc32_update(crc, buf, n);
+        crc = (uint32_t)crc32(crc, buf, (uInt)n);
         if (fwrite(buf, 1, n, out) != n) return *write_error = 1, 0;
         left -= (uint32_t)n;
     }

@@ -62,7 +62,7 @@ cp -a third_party/kenney_input_keyboard "$T/third_party/"
 mkdir -p "$T/scripts"
 cp scripts/ngx_sdk.py "$T/scripts/"
 cp -a gpu/vk gpu/compat gpu/third_party "$T/gpu/"
-cp -a third_party/imgui third_party/zstd third_party/fonts "$T/third_party/"
+cp -a third_party/imgui third_party/zstd third_party/zlib third_party/fonts "$T/third_party/"
 # (AMD FSR 4, when chosen: AMD's MIT FSR API headers, which the player's Vulkan back end builds with (make_game.py --fsr,
 # nx2/build.py). AMD's runtime is not among them: on Linux the player's own amd_fidelityfx_upscaler_vk.so, the readme)
 cp -a third_party/fidelityfx "$T/third_party/"
