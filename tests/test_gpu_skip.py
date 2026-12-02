@@ -6,7 +6,10 @@
   program 53fcaee4dc45c6ee in a cutscene (its last freeze, the restarts after it), one with no freeze, one whose freeze is its
   last line, one with an earlier run's freeze and restarts after it.
 - the builder's list (RX_VK_GPU_SKIP, from ps5/builder/known_gpu_hangs.txt): left out from the start, never in the ini
-  text, marked (build) in the row's line, drawn again by the row's Enter for the run.
+  text, marked (build) in the row's line, drawn again by the row's Enter for the run; legacy 63-bit keys (bit 63 clear)
+  match even if the real 64-bit Program::key has bit 63 set, while bit-63-set keys match only all 64 bits.
+- bit 63 of Program::key survives draw(), dispatch(), ps5_write_crash_trace() and last_freeze() without being cleared
+  for is_compute.
 - zone_boost.h's probe line: written and taken back whole.
 - The sources: draws and dispatches of a skipped program left out before they are recorded, the probe after every other
   check that leaves a dispatch out, the two Debug rows and their ini line, the watchdog writing the probe's last line when
@@ -18,7 +21,11 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from srccut import between, block
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -40,6 +47,7 @@ PROGRAM = r'''
 #include "gpu_skip.h"
 #include <cassert>
 #include <cstdio>
+#include <fcntl.h>
 #include <string>
 
 static std::string text_of(const char* path) {
@@ -52,11 +60,47 @@ static std::string text_of(const char* path) {
     return t;
 }
 
+struct FakeProgram { uint64_t key; };
+#define logf(...) ((void)0)
+
+static void fake_draw(const FakeProgram* cp) {
+@DRAW_RECORD@
+}
+
+static void fake_dispatch(const FakeProgram* cp) {
+@DISP_RECORD@
+}
+
+#undef logf
+
+static const char* const trace_paths[2] = {"fake0", "fake1"};
+static std::string captured_trace;
+#ifndef O_SYNC
+#define O_SYNC 0
+#endif
+static int fake_open(const char*, int, int) { return 42; }
+static ssize_t fake_write(int, const void* buf, size_t n) {
+    captured_trace.append(static_cast<const char*>(buf), n);
+    return static_cast<ssize_t>(n);
+}
+static int fake_close(int) { return 0; }
+#define open fake_open
+#define write fake_write
+#define close fake_close
+#define hos_ps5_klog_now(...) ((void)0)
+@WRITE_CRASH_TRACE@
+#undef open
+#undef write
+#undef close
+#undef hos_ps5_klog_now
+
 int main(int argc, char** argv) {
     // the builder's list, from the environment (the check runs with RX_VK_GPU_SKIP set: main's caller)
     assert(gpu_skip::from_build().size() == 2);   // (a short key and a repeat passed over)
     assert(gpu_skip::contains(0x1111111111111111ull) && gpu_skip::contains(0x2222222222222222ull));
     assert(gpu_skip::from_build_has(0x1111111111111111ull) && gpu_skip::total() == 2);
+    // legacy 63-bit keys (bit 63 clear) also match the real 64-bit shader if its bit 63 is 1
+    assert(gpu_skip::contains(0x9111111111111111ull) && gpu_skip::from_build_has(0x9111111111111111ull));
     assert(gpu_skip::to_text().empty());   // (not the player's: never written to the ini)
     assert(gpu_skip::describe() == "1111111111111111 (build), 2222222222222222 (build)");
     // the player's list
@@ -82,6 +126,30 @@ int main(int argc, char** argv) {
     assert(gpu_skip::to_text() == "53fcaee4dc45c6ee,23677364611b9855");
     gpu_skip::from_text("");
     assert(gpu_skip::count.load() == 0);
+    // a full 64-bit key with bit 63 set matches only itself, not the bit-63-clear key
+    assert(gpu_skip::add(0x8ba2f076e4a94acfull));
+    assert(gpu_skip::contains(0x8ba2f076e4a94acfull) && !gpu_skip::contains(0x0ba2f076e4a94acfull));
+    gpu_skip::clear();
+    // bit 63 of Program::key survives draw(), dispatch(), ps5_write_crash_trace() and last_freeze()
+    {
+        const FakeProgram skipped_gfx{0x9111111111111111ull};
+        fake_draw(&skipped_gfx);
+        assert(__atomic_load_n(&g_last_gfx_key, __ATOMIC_RELAXED) == 0);   // (must be skipped by RX_VK_GPU_SKIP=1111...)
+        const FakeProgram gfx{0xb7914ae65792d0c8ull};
+        fake_draw(&gfx);
+        captured_trace.clear();
+        ps5_write_crash_trace("GPU_FREEZE_2S", 1969);
+        assert(captured_trace.find("last_gfx=b7914ae65792d0c8") != std::string::npos);
+        gpu_skip::Freeze lf = gpu_skip::last_freeze(captured_trace);
+        assert(lf.found && lf.key == 0xb7914ae65792d0c8ull && !lf.compute);
+        const FakeProgram cs{0x8ba2f076e4a94acfull};
+        fake_dispatch(&cs);
+        captured_trace.clear();
+        ps5_write_crash_trace("GPU_FREEZE_2S", 1969);
+        assert(captured_trace.find("last_cs=8ba2f076e4a94acf") != std::string::npos);
+        lf = gpu_skip::last_freeze(captured_trace);
+        assert(lf.found && lf.key == 0x8ba2f076e4a94acfull && lf.compute);
+    }
     // the row's Enter: every one drawn again, the builder's for this run
     gpu_skip::add(0x53fcaee4dc45c6eeull);
     gpu_skip::restore_all();
@@ -179,7 +247,18 @@ def main():
     sources()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        (tmp / "t.cpp").write_text(PROGRAM, encoding="utf-8")
+        draw_src = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
+        ps5_src = (ROOT / "host/ps5/win32_ps5.c").read_text(encoding="utf-8")
+        draw_fn = block(draw_src, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d)")
+        draw_rec = between(draw_fn, "if (gpu_skip::contains(cp->key)) {", "uint64_t gfx_s0 = 0ULL", unique=False)
+        disp_fn = block(draw_src, "void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect)")
+        disp_rec = between(disp_fn, "if (gpu_skip::contains(cp->key)) {", "{   // (longshot, RX_VK_SKIP_PROG=")
+        trace_fn = block(ps5_src, "static void ps5_write_crash_trace(const char *reason, uint64_t room_mb)")
+        prog = (PROGRAM
+                .replace("@DRAW_RECORD@", draw_rec)
+                .replace("@DISP_RECORD@", disp_rec)
+                .replace("@WRITE_CRASH_TRACE@", trace_fn))
+        (tmp / "t.cpp").write_text(prog, encoding="utf-8")
         (tmp / "real.txt").write_text(TRACE, encoding="utf-8")
         (tmp / "none.txt").write_text(BOOT + "\n" + BOOT + "\n", encoding="utf-8")
         lines = TRACE.splitlines()
