@@ -9380,7 +9380,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (skip_live(cp->key)) return;   // (EvilOOT, RX_VK_SKIP_FILE)
     if (gpu_skip::contains(cp->key)) {   // (longshot: left out from the Debug tab's GPU freeze shader row, gpu_skip.h)
         static std::atomic<int> told{0};
-        if (told++ < 8) logf("vk: draws of program %016llx left out (the Debug tab's skipped shaders)", (unsigned long long)cp->key);
+        if (told++ < 8) logf("vk: draws of program %016llx left out (GPU freeze skip list)", (unsigned long long)cp->key);
         return;
     }
     if (!cp->seen_noted.exchange(true, std::memory_order_relaxed)) gpu_skip::note_drawn(cp->key, presents_now);
@@ -13052,7 +13052,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     if (!cp || !cp->ready.load(std::memory_order_acquire) || cp->failed) SKIP_HERE();
     if (gpu_skip::contains(cp->key)) {   // (longshot: left out from the Debug tab's GPU freeze shader row, gpu_skip.h)
         static std::atomic<int> told{0};
-        if (told++ < 8) logf("vk: dispatches of program %016llx left out (the Debug tab's skipped shaders)", (unsigned long long)cp->key);
+        if (told++ < 8) logf("vk: dispatches of program %016llx left out (GPU freeze skip list)", (unsigned long long)cp->key);
         return;
     }
     if (!cp->seen_noted.exchange(true, std::memory_order_relaxed))

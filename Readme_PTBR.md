@@ -50,8 +50,8 @@ Mais detalhes: [docs/architecture-overview.md](docs/architecture-overview.md), [
 ## Novidades da v0.3.40-plus
 
 - **Mods em `.zip` e aba Mods.** Mods de RomFS podem ser pastas ou arquivos `.zip` (Store ou Deflate). Cada ZIP é
-  verificado, extraído uma vez para `mod_cache/` e reaproveitado enquanto não mudar. A aba **Mods** do menu liga ou
-  desliga cada um, e a escolha fica salva em `longshot_mods.ini`.
+  verificado, extraído uma vez para `modcache/` e reaproveitado enquanto não mudar. A aba **Mods** do menu reordena e
+  liga ou desliga cada um, salvando as escolhas em `mods.json`.
 - **Microfone do DualSense.** Capturado no console (com ganho de +6 dB) para a dica da ocarina e o medidor de nível do
   menu.
 - **Amiibo virtual.** As chamadas `nn::nfp` do jogo são respondidas por um núcleo de amiibo embutido. O builder pode
@@ -211,16 +211,16 @@ A vibração funciona. Os sensores de movimento e a superfície do touch pad nã
 ## Mods
 
 Copie mods de RomFS para `/data/homebrew/PPSA99198/mods/`, como pasta (`mods/<nome>/romfs/...`) ou `.zip` (com
-`romfs/...` ou `<nome>/romfs/...` dentro). Na aba **Mods** do menu, ligue ou desligue cada um; reinicie o jogo para
-aplicar.
+`romfs/...` ou `<nome>/romfs/...` dentro). Na aba **Mods** do menu, reordene ou ligue e desligue cada um (salvo em
+`mods.json`); reinicie o jogo para aplicar.
 
-- Um ZIP novo começa **Desativado**. Mods em pasta começam ativados, a menos que o nome comece com `-` ou `_`.
-- Quando dois mods têm o mesmo arquivo, vence aquele cujo caminho vem por último na ordem (`01-...`, `02-...` definem
-  a ordem).
-- Só mods de RomFS são carregados. Patches de ExeFS (`.pchtxt`, `.ips`) aparecem como **Incompatível**: o código do
-  jogo é compilado antecipadamente.
-- Um arquivo de mod maior que o original precisa de espaço na tabela de tamanhos de recursos do jogo.
-- ZIPs ativos são extraídos para `mod_cache/`; essa pasta pode ser apagada com o jogo fechado.
+- Mods em pasta e em `.zip` começam ativados, a menos que o nome comece com `-` ou `_`.
+- Quando dois mods têm o mesmo arquivo, vence o que estiver mais abaixo na aba **Mods** (sem `mods.json`, vale a ordem
+  alfabética pelo nome: `01-...`, `02-...`).
+- Em tempo de execução só mods de RomFS são carregados. Patches de ExeFS (`.pchtxt`, `.ips`) são aplicados no build.
+- Tabelas de tamanho de recursos de mods e arquivos maiores que os originais são mesclados automaticamente em
+  `modcache/rsizetable.zs`.
+- ZIPs ativos são extraídos para `modcache/zips/`; a pasta `modcache/` pode ser apagada com o jogo fechado.
 
 Regras completas, limites e o formato dos arquivos: [docs/dev/reference/mods.md](docs/dev/reference/mods.md).
 
@@ -256,10 +256,10 @@ Mais: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 ├── Data/, Data.idx             os dados do jogo: 53 pacotes e o índice (copie Data.idx por último)
 ├── longshot_env.txt            as configurações do perfil de console
 ├── longshot_options.ini        suas configurações do menu
-├── longshot_mods.ini           suas escolhas de mods
+├── mods.json                   a ordem e ativação dos seus mods
 ├── language.txt                o idioma escolhido no menu
 ├── user/                       SEUS SAVES: faça backup
-├── mods/, mod_cache/           seus mods e os ZIPs extraídos
+├── mods/, modcache/            seus mods, ZIPs extraídos e tabela de tamanhos mesclada
 ├── amiibo/                     o catálogo de amiibo, se baixado
 ├── fsr4/lite/                  arquivos opcionais do FSR 4
 ├── cache/, radv-shader-cache/  shaders criados durante o jogo (podem ser apagados)
@@ -270,7 +270,7 @@ Mais: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 
 ## Atualização e saves
 
-1. Faça backup de `user/`, `longshot_options.ini` e `longshot_mods.ini` do console por FTP.
+1. Faça backup de `user/`, `longshot_options.ini` e `mods.json` do console por FTP.
 2. Monte de novo com o builder novo (na mesma pasta, para que `longshot-ps5-work` deixe o build mais curto).
 3. Copie a nova `PPSA99198` por cima da que está no console. Saves e configurações são mantidos.
 

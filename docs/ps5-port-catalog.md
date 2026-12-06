@@ -270,7 +270,7 @@ Tests cut functions out of `vk_menu.cpp` by text (`tests/srccut.py`): run `tests
 - **Console-only behaviour** (`#ifdef __PROSPERO__` in `vk_menu.cpp`): Frame generation values named by their effect
   ("2x (game at 30 fps)", "Fill to 60 fps"); Frame generation by: Built-in / MihawkGen / Lossless; Threaded rendering
   On = recorder thread only, Auto = Off; Auto output 1280x720 on base consoles; no "open folder" actions (no desktop).
-- **Files:** `longshot_options.ini` (settings), `longshot_mods.ini` (Mods tab), `language.txt` (Game language),
+- **Files:** `longshot_options.ini` (settings), `mods.json` (Mods tab), `language.txt` (Game language),
   `gpu_skip=` inside the options file.
 
 ---

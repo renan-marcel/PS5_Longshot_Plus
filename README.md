@@ -49,8 +49,8 @@ More detail: [docs/architecture-overview.md](docs/architecture-overview.md), [do
 ## What's new in v0.3.40-plus
 
 - **`.zip` mod packages and a Mods tab.** RomFS mods can be folders or `.zip` files (Store or Deflate). Each ZIP is
-  checked, extracted once to `mod_cache/` and reused while it is unchanged. The menu's **Mods** tab turns each one on
-  or off, saved in `longshot_mods.ini`.
+  checked, extracted once to `modcache/` and reused while it is unchanged. The menu's **Mods** tab reorders mods and
+  turns each one on or off, saved in `mods.json`.
 - **DualSense microphone.** Captured on the console (with +6 dB gain) for the game's ocarina hint and the menu's level
   meter.
 - **Virtual amiibo.** The game's `nn::nfp` calls are answered by a built-in amiibo core. The builder can download the
@@ -209,14 +209,15 @@ Rumble works. Motion controls and the touch pad's surface are not read.
 ## Mods
 
 Copy RomFS mods to `/data/homebrew/PPSA99198/mods/`, as a folder (`mods/<name>/romfs/...`) or a `.zip` (containing
-`romfs/...` or `<name>/romfs/...`). In the menu's **Mods** tab, turn each one on or off; restart the game to apply.
+`romfs/...` or `<name>/romfs/...`). In the menu's **Mods** tab, reorder them or turn each one on or off (saved in
+`mods.json`); restart the game to apply.
 
-- A new ZIP starts **Disabled**. Folder mods start enabled unless their name starts with `-` or `_`.
-- When two mods have the same file, the one whose path sorts last wins (`01-...`, `02-...` set the order).
-- Only RomFS mods load. ExeFS patches (`.pchtxt`, `.ips`) are shown as **Incompatible**: the game's code is compiled
-  ahead of time.
-- A mod file larger than the game's own needs the resource size table grown for it.
-- Active ZIPs are extracted to `mod_cache/`; it can be deleted with the game closed.
+- Folder and `.zip` mods start enabled unless their name starts with `-` or `_`.
+- When two mods have the same file, the one lower in the **Mods** tab wins (with no `mods.json`, alphabetical by name:
+  `01-...`, `02-...`).
+- Only RomFS mods load at runtime. ExeFS patches (`.pchtxt`, `.ips`) are applied ahead of time at build time.
+- Mod resource size tables and grown files are merged automatically into `modcache/rsizetable.zs`.
+- Active ZIPs are extracted to `modcache/zips/`; `modcache/` can be deleted with the game closed.
 
 Full rules, limits and the file contract: [docs/dev/reference/mods.md](docs/dev/reference/mods.md).
 
@@ -252,10 +253,10 @@ More: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 ├── Data/, Data.idx             the game's data: 53 packs and their index (copy Data.idx last)
 ├── longshot_env.txt            the console profile's switches
 ├── longshot_options.ini        your menu settings
-├── longshot_mods.ini           your mod choices
+├── mods.json                   your mod order and switches
 ├── language.txt                the menu's Game language
 ├── user/                       YOUR SAVES: back them up
-├── mods/, mod_cache/           your mods and the extracted ZIPs
+├── mods/, modcache/            your mods, extracted ZIPs and merged size table
 ├── amiibo/                     the amiibo catalogue, if downloaded
 ├── fsr4/lite/                  optional FSR 4 files
 ├── cache/, radv-shader-cache/  shaders made as you play (safe to delete)
@@ -266,7 +267,7 @@ More: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 
 ## Updating and saves
 
-1. Back up `user/`, `longshot_options.ini` and `longshot_mods.ini` from the console over FTP.
+1. Back up `user/`, `longshot_options.ini` and `mods.json` from the console over FTP.
 2. Build again with the new builder (into the same folder, so `longshot-ps5-work` makes it shorter).
 3. Copy the new `PPSA99198` over the one on the console. Saves and settings are kept.
 

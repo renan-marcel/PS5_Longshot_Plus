@@ -69,9 +69,6 @@ void menu_amiibo_touch();
 const char* menu_amiibo_touch_text();   // (Touch, or Remove while a figure is on the reader)
 // (longshot) the Debug tab's GPU freeze rows (menu/gpu_freeze.cpp, gpu_skip.h)
 const char* menu_freeze_hint(int variant);     // (the shader an earlier run froze on, and whether it is left out)
-const char* menu_skipped_hint(int variant);    // (the shaders left out, listed)
-std::string menu_skipped_text();               // (None, or Restore and how many)
-void menu_skipped_restore();                   // (every one drawn again, the list saved)
 namespace i18n {   // (vk_menu_i18n.h: the languages the language rows choose between)
 int lang_count();
 const char* lang_name(int index);

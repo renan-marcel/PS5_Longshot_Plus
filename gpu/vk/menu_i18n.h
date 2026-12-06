@@ -659,6 +659,7 @@ inline constexpr Entry kpt_BR[] = {
     {"The menus stretched over the whole screen, as before.", "Os menus esticados sobre a tela inteira, como antes."},
     {"The mouse stands in for the right stick, with its curve and top speed.", "O mouse substitui o analógico direito, com a curva e a velocidade máxima dele."},
     {"The mouse turns the camera itself, one to one, as in a PC game.", "O mouse gira a própria câmera, um para um, como num jogo de PC."},
+    {"The picture stays SDR: PS5 VideoOut refused HDR10. Turn HDR off, then on to retry.", "A imagem continua em SDR: o VideoOut do PS5 recusou HDR10. Desative e reative o HDR para tentar novamente."},
     {"The picture's shape: your monitor's own (the default: wider on an ultrawide, narrower on 4:3 or 16:10), the game's 16:9, or another your screen has. The Output resolution lists that shape's sizes. Applies after a restart.", "O formato da imagem: o do seu monitor (o padrão: mais largo em um ultrawide, mais estreito em 4:3 ou 16:10), o 16:9 do jogo ou outro que a sua tela tenha. A Resolução de saída lista os tamanhos desse formato. Vale após reiniciar."},
     {"The plain copy.", "A cópia simples."},
     {"The renderer's own: made from the finished picture alone.", "A do próprio renderizador: feita só a partir da imagem final."},
