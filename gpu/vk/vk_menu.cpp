@@ -37,6 +37,7 @@
 
 #include "vk_paths.h"
 #include "vk_menu.h"
+#include "zone_boost.h"   // (longshot: g_last_draw_key, g_last_present_seen: the GPU freeze shader row)
 #include "../../host/hos_atomic_file.h"
 #include "vk_menu_hit.h"
 #include "amiibo_catalogue.h"   // (the Amiibo tab: the figures, their pictures)

@@ -5944,7 +5944,7 @@ static void evict_unwanted_zone(int target_zone, uint64_t completed) {
     for (Texture* tex : gone) {
         evicted_count++;
         evicted_bytes += tex->bytes + tex->pad;
-        destroy_later(*tex);
+        destroy_later(*tex, completed);
         forget_gpu(tex);
     }
     // (as the dead targets' sweep: out of rendered_targets before the table lets them go, which the sweep walks each present)

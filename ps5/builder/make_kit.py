@@ -65,10 +65,10 @@ def main():
     if release == "unknown":
         sys.exit("make_kit: cannot package a runtime with an unknown version; build from a tagged checkout or set LONGSHOT_VERSION")
     expected_stamp = b.version.describe(ROOT).encode("ascii")
-    runtime_object = next(o for o in objects if os.path.basename(o) == "host_hos_main.o")
+    runtime_object = next(o for o in objects if os.path.basename(o) == "host_host_hos_main.o")   # (build.py names a host object by its path from the root)
     with open(runtime_object, "rb") as f:
         if expected_stamp not in f.read():
-            sys.exit("make_kit: host_hos_main.o does not contain the expected version stamp %s; rebuild with ps5/build.py --kit"
+            sys.exit("make_kit: host_host_hos_main.o does not contain the expected version stamp %s; rebuild with ps5/build.py --kit"
                      % expected_stamp.decode("ascii"))
     if os.path.exists(kit):
         shutil.rmtree(kit)
