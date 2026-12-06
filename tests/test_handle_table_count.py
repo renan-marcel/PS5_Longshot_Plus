@@ -179,6 +179,9 @@ def main():
         info_h[info_h.index('inline constexpr u32 kSimTurfStorageBit'):info_h.index('[[nodiscard]] constexpr u32 SimTurfStorageOrig(')],
         block(info_h, '[[nodiscard]] constexpr u32 SimTurfStorageOrig('),
         '}',
+        # (where a binding starts, storage_binding.h, at a PC's 16 bytes: this check's addresses are on that boundary)
+        block((root / 'gpu/vk/storage_binding.h').read_text(encoding='utf-8'), 'constexpr uint64_t storage_binding_start('),
+        'uint64_t storage_binding_align() { return 16; }',
         block(shader, 'uint64_t stage_storage_base('),
         block(shader, 'uint32_t stage_storage_word('),
         *optional,

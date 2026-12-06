@@ -2,6 +2,7 @@
 
 #include "compat/longshot_env.h"
 #include "vk_internal.h"
+#include "vk_new.h"
 #include "zone_boost.h"
 
 #if !defined(_WIN32)
@@ -92,7 +93,11 @@ struct ThreadScratch {
             return false;
         }
 
-        auto* n = new (std::nothrow) ArenaNode();
+        ArenaNode* n;
+        {
+            const NewNothrow nothrow;   // (a refusal: no registry node, the arena still this thread's; not the new_handler's wait and stop)
+            n = new (std::nothrow) ArenaNode();
+        }
         if (n) {
             pthread_mutex_lock(&g_registry_mu);
             n->next = g_registry_head;

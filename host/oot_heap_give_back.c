@@ -7,7 +7,7 @@
    the guest pages only grow (3.7 to 4.3 GB of the heap in 100 s between Hyrule Field and the Market, nothing given back,
    then the memory floor's exit).
 
-   nx2/oot_patches.py puts hos_oot_heap_free first in f_803b44e0, sead::ExpHeap::free(heap x0, pointer x1) in this build
+   game/oot_sites.c calls hos_oot_heap_free at the heap.free site, f_803b44e0, sead::ExpHeap::free(heap x0, pointer x1) in this build
    (vtable 0x84c172c8 +0x38; host/oot_heap_retry.c reads the same heaps). It returns nothing and the free runs after it,
    once, whatever it did. The block is read as host/heap_give_back.h says (its header only, never the payload):
 

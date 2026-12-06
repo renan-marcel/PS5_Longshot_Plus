@@ -35,7 +35,7 @@ takes 540 MB more and the renderer past its own 2560 MB). Hyrule Castle Town, wh
 port kept a reserve for the game, has not been played at it: `RX_VK_TEX_MAX_DIM=512` is the old limit. At 3840x2160 a Pro plays the forest at about 40 frames a second shown with
 frame generation on (the owner's play, 2026-11-16; not measured from the log).
 
-The title is **PPSA99198, Longshot**, so PS5_Hookshot's PPSA99024 on a console is left alone.
+The title is **PPSA99198, PS5 Longshot Plus**: an ID of its own, beside upstream Longshot's LGSH00001, so both can be installed on one console. An old upstream folder (PPSA99025 up to upstream's v0.1.4, a Longshot one only) has its saves, settings and caches taken over at the first start (host/ps5/migrate_id.c; HOS_PS5_NO_MIGRATE=1 takes nothing). PS5_Hookshot's PPSA99024 on a console is left alone.
 
 ## Branches
 
@@ -80,7 +80,8 @@ VMA `v3.3.0`.
 - `host/posix/win32_posix.c`: a new thread takes the process's affinity through `scePthreadSetaffinity`.
 - `host/ps5/win32_ps5.h`: a small `std::atomic_ref`, which the SDK's C++ library lacks and Longshot's back end uses.
 - `host/ps5/hos_sdl_ps5.c`: stand-ins for the calls `hos_sdl.h` gained (text input, clipboard, Steam pads).
-- The game is looked for in `/data/longshotplus/roms` first (with `/data/longshot/roms`, `/data/eglantineps5/roms`, and `/data/lichii/roms/oot` as automatic fallbacks), under the name the dump has.
+- The game is looked for as `/data/longshot/oot.nup` first, then in the emulators' folders (`/data/eglantineps5/roms`
+  under the name the dump has or as `oot.nup`, `/data/lichii/roms/oot/oot.nup`, `/data/prosperoeden/roms/oot/oot.nup`).
 
 ## Building
 
@@ -89,12 +90,16 @@ For players there is the builder (`ps5/builder/README.md`). A developer's whole 
 
 ```
 export PS5_VULKAN=<a built PS5_Vulkan at 7f492b4c> PS5_MIHAWKGEN=<PS5_MihawkGen>
-LONGSHOT_LIFT_JOBS=1 OOT_WORK=$PWD/work/lift python -I nx2/lift.py --standalone --write --exefs <exefs> --work $PWD/work/lift
-python -I ps5/build.py --jobs N
+cargo build --release -p longshot-builder                       # upstream's builder: it reads the game and translates it
+bash ps5/tools/build-rust.sh                                    # the game's Rust for the console (emulated TLS)
+B=target/release/longshot-builder W=$PWD/work/lift
+$B image --game <game.nup | dump folder> --work $W --out $PWD/work/pc-out --root .
+$B dev lift --work $W --repo . --exefs $W/exefs --memory-base 0x1000000000 --dirty-pages 16777216 --jobs N
+OOT_WORK=$W python -I ps5/build.py --jobs N
 ```
 
-The lift holds about 6 GB and more as it writes (it was stopped for want of memory with less than ~10 GB free); each
-compile of a lifted chunk about 1.4 GB. The compile took 40 minutes at 6 jobs.
+The two lift options are the console's guest window (64 GiB at 0x1000000000, a page marks' table for it): `ps5/build.py`
+`LIFT_OPTIONS`. The lift writes about 500 units of LLVM IR, 6 GB of text; the largest takes about 1.9 GB to compile.
 
 Install and run (the control payload `ps5vkctl` on the console, port 9111):
 
@@ -110,7 +115,7 @@ PS5_HOST=<console address> python3 ps5/tools/run.py NAME --seconds 150      # kl
 
 The capture tools see only the console's shell, not the title: for screenshots of the Insert menu add
 `--env RX_VK_SHOT_MENU=1` (the menu drawn into each shot) and steer it with `--env 'RX_VK_MENU_SCRIPT=45:INS,48:TABR,...'`
-(keys in docs/development.md). `--env HOS_PS5_LANG_ID=<number>` stands in for the console's language (the
+(keys in gpu/vk/switches.def). `--env HOS_PS5_LANG_ID=<number>` stands in for the console's language (the
 SCE_SYSTEM_PARAM_LANG numbers: 1 English (US), 17 Portuguese (Brazil), 12 Finnish, which the game does not have).
 
 ## Test console
@@ -137,3 +142,10 @@ Notes from the PS5_Hookshot build on this console:
 
 - No game files, keys or built titles in this repository: everything a build makes comes from the game copy.
 - Longshot is GPL-3.0 (see `LICENSE`); the port keeps that licence.
+
+## CJK menu fonts
+
+PS5 titles do not have `%WINDIR%\Fonts` or `/usr/share/fonts`, so Chinese, Japanese, and Korean menu strings fall back to missing-glyph boxes unless a user-supplied CJK font is placed alongside the title.
+
+To enable full CJK glyphs on PS5 without shipping copyrighted font binaries, copy an open-source CJK font (such as `NotoSansCJK-Regular.ttc`) or your system font (`msyh.ttc`, `msjh.ttc`, `YuGothM.ttc`, `meiryo.ttc`, `malgun.ttf`) into `/data/homebrew/<TITLE_ID>/fonts/` (or `w/Fonts/`), which mounts at `/app0/fonts/` and `/app0/w/Fonts/` at runtime.
+

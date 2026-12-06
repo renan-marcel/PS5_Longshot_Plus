@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <algorithm>
 #include <string>
@@ -22,16 +23,14 @@ struct ProgressClock {
     static constexpr double kSmooth = 8.0;     // (seconds: the estimate's time constant)
     double t[kSamples]{};
     size_t done[kSamples]{};
-    size_t base_done = 0;
     int n = 0, head = 0;   // (the samples, oldest at head)
     double last_note = -1, shown = -1;
 
-    void reset() { n = head = 0, base_done = 0, last_note = shown = -1; }
+    void reset() { n = head = 0, last_note = shown = -1; }
     /// A sample: at seconds t_now, done of total (four a second at most are kept)
     void note(double t_now, size_t done_now, size_t total) {
         if (n && done_now < done[(head + n - 1) % kSamples]) reset();   // (a new stage)
         if (last_note >= 0 && t_now - last_note < 0.25) return;
-        if (n == 0) base_done = done_now;
         const double dt = last_note < 0 ? 0 : t_now - last_note;
         last_note = t_now;
         if (n == kSamples) head = (head + 1) % kSamples, n--;
@@ -53,9 +52,7 @@ struct ProgressClock {
         const int last = (head + n - 1) % kSamples;
         const double span = t[last] - t[head];
         if (done[last] >= total) return 0;
-        const size_t session_total = total > base_done ? total - base_done : total;
-        const size_t session_done = done[last] > base_done ? done[last] - base_done : 0;
-        if (span < kFirst || done[last] <= done[head] || (double)session_done < (double)session_total * kMinShare) return -1;
+        if (span < kFirst || done[last] <= done[head] || (double)done[last] < (double)total * kMinShare) return -1;
         const double rate = (double)(done[last] - done[head]) / span;
         return (double)(total - done[last]) / rate;
     }
@@ -68,26 +65,17 @@ inline std::string with_commas(size_t v) {
     return s;
 }
 
-/// "about 40 s left" or "about 1 min 30 s left"; empty when unknown
+/// "about 40 s left": up to 5 s under a minute, whole minutes above; empty when unknown
 inline std::string left_text(double secs) {
     if (secs < 0) return "";
     char b[48];
     if (secs < 10) return "a few seconds left";
-    const int rounded = (int)((secs + 4.999) / 5) * 5;
-    if (rounded < 60) {
-        snprintf(b, sizeof b, "about %d s left", rounded);
-    } else if (rounded < 600) {
-        const int mins = rounded / 60;
-        const int rem_s = rounded % 60;
-        if (rem_s > 0) snprintf(b, sizeof b, "about %d min %d s left", mins, rem_s);
-        else snprintf(b, sizeof b, "about %d min left", mins);
-    } else {
-        snprintf(b, sizeof b, "about %d min left", (int)(secs / 60 + 0.5));
-    }
+    if (secs < 55) snprintf(b, sizeof b, "about %d s left", (int)((secs + 4.999) / 5) * 5);
+    else snprintf(b, sizeof b, "about %d min left", secs < 90 ? 1 : (int)(secs / 60 + 0.5));
     return b;
 }
 
-/// The version as players see it, from the build's name (nx2/version.py: "<release> (source 1a2b3c4d)"), without the source
+/// The version as players see it, from the build's name (builder/crates/build-compile/src/generated/version.rs: "<release> (source 1a2b3c4d)"), without the source
 /// fingerprint (the log's first line and bug reports keep it): a release as its tag, "v3.0.0" or "v3.0.0-rc.1"; a nightly
 /// ("nightly-46-434712bb") as the launcher names it, "Nightly 46 · 434712bb"; a build between tags ("v3.0.0-rc.1-2-g619c897-dirty",
 /// git describe) as its tag and "dev"; anything else as it is
@@ -162,7 +150,7 @@ struct StartupState {
 };
 
 /// What goes under the bar on the right: the time left while there is work counted, and once all of it is (the bar full, the
-/// start not finished) what the start still does, not "a few seconds left" for as long as that takes (#714)
+/// start not finished) what the start still does, not "a few seconds left" for as long as that takes
 inline std::string waiting_text(const StartupState& s) {
     if (s.saving) return "Saving the pipeline cache";
     const bool counted = s.whole >= 0 ? s.whole >= 1 : s.total && s.done >= s.total;
@@ -221,6 +209,28 @@ struct PrepareBar {
         else f = 1;
         shown = std::max(shown, f);
         return shown;
+    }
+};
+
+/// (longshot) prepare_run's count of the shader programs (PrepareBar's part 0), each at what it costs. The count is still in
+/// programs, as the log and the screen show it ("12,345 / 38,809 shaders"), and is all of them only when all the work is done.
+/// A graphics program is three translations of a few milliseconds; a compute program whose variants the driver compiles (up to 64
+/// of them) takes seconds, on Intel's drivers minutes. Counted one program each, the compute programs, prepared first and about one
+/// in eighteen of the seed, would hold the bar still for as long as they take (0% after 43 minutes on an Intel Arc). Work is counted in thirds of a graphics program
+struct PrepareWork {
+    static constexpr uint64_t kGraphics = 3;       // (a program's translations, one for each of its three bone inputs)
+    static constexpr uint64_t kComputeWarm = 45;   // (a compute program's driver compiles: the cost of fifteen graphics programs)
+    size_t programs = 0;
+    uint64_t whole = 0;       // (all the work)
+    uint64_t warm_each = 0;   // (one compute program's driver compiles; 0 when this run compiles none)
+
+    PrepareWork(size_t programs_, size_t computes, bool warm)
+        : programs(programs_), whole(kGraphics * programs_ + (warm ? kComputeWarm * computes : 0)),
+          warm_each(warm ? kComputeWarm : 0) {}
+    /// The programs' worth done, for progress(done, programs): under programs until all the work is done
+    size_t done(uint64_t work) const {
+        if (work >= whole) return programs;
+        return (size_t)(work * programs / whole);
     }
 };
 

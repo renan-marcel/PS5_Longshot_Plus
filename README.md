@@ -34,7 +34,7 @@ Nintendo Switch 2, with a desktop **builder** for Windows, Linux and macOS.
 
 ## How it works
 
-1. The builder reads the game's ARM64 program from your `.nup` and translates it to C (`nx2/lift.py`).
+1. The builder reads the game's ARM64 program from your `.nup` and translates it to LLVM IR (`longshot-builder`, Rust).
 2. That C is compiled for the PS5 (`x86_64-sie-ps5`) and linked with Longshot's runtime (`host/`), which plays the
    part of the Switch's system, and the Vulkan renderer (`gpu/vk/`), which replays the game's NVN2 graphics on
    RADV, Mesa's Vulkan driver for AMD GPUs, ported to the PS5 (`PS5_Vulkan`).
@@ -121,7 +121,7 @@ Each file has a `.sha256` beside it.
    - **Game data as a folder**: loose files in `Data/` instead of packs, only if you need them.
    - **Skip shaders known to hang the GPU**: on by default (`ps5/builder/known_gpu_hangs.txt`).
    - **Memory to use**: lower it on a PC with little free memory.
-5. Press **Build**. The steps are: reading the game's program, translating it to C, compiling for the console,
+5. Press **Build**. The steps are: reading the game's program, translating the game's code, compiling for the console,
    linking, making the title folder, listing the game's shaders, extracting the game's data and, if chosen,
    downloading the amiibo. **Stop** keeps what is done; the next Build continues from there.
 
@@ -218,7 +218,7 @@ Copy RomFS mods to `/data/homebrew/PPSA99198/mods/`, as a folder (`mods/<name>/r
 - A mod file larger than the game's own needs the resource size table grown for it.
 - Active ZIPs are extracted to `mod_cache/`; it can be deleted with the game closed.
 
-Full rules, limits and the file contract: [docs/mods.md](docs/mods.md).
+Full rules, limits and the file contract: [docs/dev/reference/mods.md](docs/dev/reference/mods.md).
 
 ---
 
@@ -305,7 +305,7 @@ After an update that changes the renderer, deleting `cache/` and `radv-shader-ca
 
 ## For developers
 
-- Development guide: [docs/development.md](docs/development.md). PS5 port: [docs/PS5.md](docs/PS5.md) and
+- Development guide: [docs/dev/README.md](docs/dev/README.md). PS5 port: [docs/PS5.md](docs/PS5.md) and
   [ps5/README.md](ps5/README.md).
 - The kit (everything of the title that is not the game) is built by `ps5/builder/build_kit.sh`; the packages by
   `ps5/builder/package.py`. The **Builder release** workflow builds and attaches them when a release is published.

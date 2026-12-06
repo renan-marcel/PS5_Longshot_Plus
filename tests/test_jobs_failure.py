@@ -78,6 +78,7 @@ def main():
             shutil.copy(ROOT / "gpu/vk" / name, folder / name)
         (folder / "vk_internal.h").write_text(stubs["STUB_INTERNAL"], encoding="utf-8")
         (folder / "vk_draw.h").write_text(stubs["STUB_DRAW"], encoding="utf-8")
+        (folder / "zone_scratch.h").write_text(stubs["STUB_ZONE_SCRATCH"], encoding="utf-8")   # (longshot: the worker's arena)
         exe = folder / "jobs-failure.exe"
         subprocess.run([args.cxx, "-std=c++20", "-Wall", "-Wextra", "-pthread", "-I", str(folder), "-I", str(ROOT / "gpu/vk/compat"),
                         str(folder / "vk_jobs.cpp"), str(ROOT / "tests/test_jobs_failure.cpp"), "-o", str(exe)], check=True)

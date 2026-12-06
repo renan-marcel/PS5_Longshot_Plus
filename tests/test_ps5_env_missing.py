@@ -26,14 +26,19 @@ ROOT = Path(__file__).resolve().parents[1]
 SAFE = {"HOS_PS5_MEM_FLOOR_MB": "400", "RX_VK_TEX_MAX_DIM": "512", "RX_VK_TEX_SKIP_MB": "2", "HOS_PS5_TEX_RESERVE_MB": "1800"}
 
 HEAD = r'''
+#include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 typedef unsigned int DWORD;
 #define MAX_PATH 260
+#define HOS_PATH_CAP 4096   /* (host/hos_paths.h) */
+#define SEP '/'
+#include "longshot_profile.h"   /* (a play profile's longshot_env.txt, host/longshot_profile.h) */
 static char game_path[512];
 static DWORD hos_game_path_a(char *buf, DWORD size) { snprintf(buf, size, "%s", game_path); return (DWORD)strlen(buf); }
+static int hos_organized_build(void) { return 0; }   /* (a title folder: longshot_env.txt beside the game) */
 static char logged[4096];
 static void hos_log(const char *fmt, ...) {
     va_list ap; va_start(ap, fmt);
@@ -63,7 +68,7 @@ def need(cond, what):
 
 def run(cc, src, tmp, title, extra=()):
     exe = tmp / "env"
-    r = subprocess.run([cc, "-std=c11", "-D_GNU_SOURCE", "-DHOS_ENV_SAFE_TEST", "-Wall", "-Wno-unused-function", "-g",
+    r = subprocess.run([cc, "-std=c11", "-D_GNU_SOURCE", "-DHOS_ENV_SAFE_TEST", "-Wall", "-Wno-unused-function", "-g", "-I", str(ROOT / "host"),
                         str(src), "-o", str(exe)], capture_output=True, text=True)
     need(r.returncode == 0, "load_longshot_env compiles with the stand-ins: " + r.stderr[-3000:])
     r = subprocess.run([str(exe), str(title)] + list(extra), capture_output=True, text=True, timeout=30)

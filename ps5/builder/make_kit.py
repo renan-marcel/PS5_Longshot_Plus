@@ -5,8 +5,10 @@
 Run after `ps5/build.py --kit` (or a whole build) of this checkout: work/ps5 holds the objects. No game is needed: the
 kit's objects are the ones no game file goes into (ps5/builder/build_kit.sh does all of it from a fresh clone). The kit holds the
 objects of the runtime, the Vulkan back end, Dear ImGui, libopus and PS5_MihawkGen compiled for the console; RADV, FFmpeg,
-dav1d and zstd as libraries; the payload SDK's headers and libraries; the link's scripts and flags; the lifter's sources
-(nx2, host, third_party/a64-kit) and the title folder's own files. Nothing in it comes from a game: ps5/builder/pipeline.py
+dav1d and zstd as libraries, and the game's Rust (longshot-rs, built for the console: ps5/tools/build-rust.sh); the payload
+SDK's headers and libraries; the link's scripts and flags; what the translation reads of the repository (host, game) with
+its runtime (builder/rt), and the title folder's own files. The translator itself, upstream's longshot-builder built for the
+PC the kit is used on, goes in tools/bin (LONGSHOT_BUILDER names it; else builder's own target/release). Nothing in it comes from a game: ps5/builder/pipeline.py
 adds the game's part on the player's PC. What each part is and its licence: the kit's NOTICE.md.
 """
 import argparse
@@ -53,8 +55,8 @@ def main():
     b = load_build()
     kit = os.path.abspath(a.out)
     work = b.OUT
-    rt64 = os.path.join(work, "rt64")
-    jobs = b.jobs_for(rt64, os.path.join(work, "gen"))
+    b.kit_dirs()   # (as build.py --kit compiled them: against the lift's runtime alone, no game)
+    jobs = b.jobs_for(os.path.join(work, "gen"))
     objects = sorted(j[1] for j in jobs if not os.path.basename(j[1]).startswith("game_"))
     missing = [o for o in objects if not os.path.exists(o) or not os.path.exists(o + ".key")]
     if missing:
@@ -83,15 +85,17 @@ def main():
 
     # ---- libraries ----
     vulkan, sdk = os.path.abspath(b.VULKAN), os.path.abspath(b.SDK)
-    # (the CRT and the stubs that name AGC's imports, as ps5/tools/link.sh makes them)
+    # (the CRT and the stubs that name AGC's imports and the microphone's libSceAudioIn's, as ps5/tools/link.sh makes them)
     cc = lambda *args: subprocess.run(["sh", os.path.join(vulkan, "tooling", "prospero-clang18")] + list(args), check=True,
                                       env=dict(os.environ, PS5_PAYLOAD_SDK=sdk, PS5_CLANG=os.environ.get("PS5_CLANG") or shutil.which("clang")))
     cc("-std=c++20", "-O2", "-fno-exceptions", "-fno-rtti", "-c", os.path.join(vulkan, "tooling", "native", "app_crt.cpp"),
        "-o", os.path.join(kit, "obj", "app_crt.o"))
     os.makedirs(os.path.join(kit, "lib", "stubs"))
-    for lib, src in (("libSceAgc", "agc_canary_link_stub.c"), ("libSceAgcDriver", "agc_driver_canary_link_stub.c")):
+    for lib, src in (("libSceAgc", os.path.join(vulkan, "vendor", "ps5", "sdk", "stubs", "agc_canary_link_stub.c")),
+                     ("libSceAgcDriver", os.path.join(vulkan, "vendor", "ps5", "sdk", "stubs", "agc_driver_canary_link_stub.c")),
+                     ("libSceAudioIn", os.path.join(ROOT, "ps5", "stubs", "audio_in_link_stub.c"))):
         o = os.path.join(kit, "lib", "stubs", lib + "_stub.o")
-        cc("-std=c11", "-O2", "-fPIC", "-c", os.path.join(vulkan, "vendor", "ps5", "sdk", "stubs", src), "-o", o)
+        cc("-std=c11", "-O2", "-fPIC", "-c", src, "-o", o)
         subprocess.run([os.path.join(sdk, "bin", "prospero-lld"), "--shared", "-soname", lib + ".prx", "-o",
                         os.path.join(kit, "lib", "stubs", lib + ".so"), o], check=True)
         os.remove(o)
@@ -106,6 +110,17 @@ def main():
     for n in ("libavcodec.a", "libswscale.a", "libavutil.a", "libdav1d.a"):
         copy(os.path.join(b.FFMPEG, "lib", n), os.path.join(kit, "lib", n))
     copy(os.path.join(b.DEPS, "zstd", "lib", "libzstd.a"), os.path.join(kit, "lib", "libzstd.a"))
+    if not os.path.exists(b.RUST_LIB):
+        sys.exit("make_kit: the game's Rust for the console is not built (ps5/tools/build-rust.sh): %s" % b.RUST_LIB)
+    copy(b.RUST_LIB, os.path.join(kit, "lib", "liblongshot_rs.a"))
+    # (the lift's runtime as the kit's objects were compiled against it: pipeline.py checks a player's lift wrote the same)
+    for f in os.listdir(b.RT):
+        copy(os.path.join(b.RT, f), os.path.join(kit, "rt", f))
+    builder = os.environ.get("LONGSHOT_BUILDER") or next(
+        (x for x in (os.path.join(ROOT, "target", "release", "longshot-builder"),
+                     os.path.join(ROOT, "builder", "target", "release", "longshot-builder")) if os.path.exists(x)), None)
+    if builder:   # (for this PC's system: package.py puts each system's own in its package)
+        copy(builder, os.path.join(kit, "tools", "bin", "longshot-builder"))
     shutil.copytree(os.path.join(sdk, "target"), os.path.join(kit, "sdk", "target"), symlinks=False)
 
     # ---- the link: PS5_Vulkan's recipe, read from its own script, its paths made the kit's ----
@@ -142,7 +157,7 @@ printf '%s\0' "${radv_link_inputs[@]}"
     exported = set()
     libs = sorted(f for f in os.listdir(os.path.join(sdk, "target", "lib")) if f.endswith(".so"))
     for lib in [os.path.join(sdk, "target", "lib", f) for f in libs if f not in ("libkernel_sys.so", "libScePosixForWebKit.so")] + \
-            [os.path.join(kit, "lib", "stubs", n) for n in ("libSceAgc.so", "libSceAgcDriver.so")]:
+            [os.path.join(kit, "lib", "stubs", n) for n in ("libSceAgc.so", "libSceAgcDriver.so", "libSceAudioIn.so")]:
         out = subprocess.run([os.path.join(sdk, "bin", "llvm-nm"), "-D", "--defined-only", lib], capture_output=True, text=True).stdout
         exported.update(l.split()[-1] for l in out.splitlines() if l.strip())
     with open(os.path.join(kit, "link", "exported.txt"), "w") as f:
@@ -150,21 +165,31 @@ printf '%s\0' "${radv_link_inputs[@]}"
 
     # ---- the game's compile flags, as ps5/build.py has them ----
     game = next(j for j in jobs if os.path.basename(j[1]) == "game_a64_rt.o")
-    game_places = [(rt64, "{rt64}"), (b.GEN, "{gen}"), (os.path.join(b.kit.KIT, "rt"), "{kit}/src/third_party/a64-kit/rt"),
-                   (os.path.join(ROOT, "nx2", "rt"), "{kit}/src/nx2/rt")]
+    # (b.GEN holds gen/rt too; host/ and game/ are the kit's copies)
+    game_places = [(b.GEN, "{gen}"), (b.HOST.rstrip(os.sep), "{kit}/src/host"), (b.GAME, "{kit}/src/game")]
 
     def game_placed(arg):
         for real, name in game_places:
             arg = arg.replace(real, name)
-        if "/home/" in arg:
+        if "/home/" in arg or ROOT in arg:
             sys.exit("make_kit: a compile flag still names this PC: " + arg)
         return arg
 
-    # ---- the lifter and what it reads ----
-    for rel in tracked("nx2", "host", "third_party/a64-kit", "assets/longshot.png", "assets/pipeline_states", "LICENSE"):
-        if rel.startswith("nx2/test_") or "/tests/" in rel:
+    # ---- what the translation reads of the repository (dev lift --repo: host/ and game/), and the lists' sources ----
+    # (and what the button prompts are drawn from: shader_lists.py)
+    for rel in tracked("host", "game", "builder/rt", "assets/longshot.png", "assets/pipeline_states", "assets/prompt_faces",
+                       "third_party/kenney_input", "third_party/kenney_input_keyboard", "LICENSE"):
+        if "/tests/" in rel:
             continue
         copy(os.path.join(ROOT, rel), os.path.join(kit, "src", rel))
+
+    # (longshot-builder takes src/ for its tools' root only if it sees these folders ("is not Longshot's tools" otherwise); the
+    # console's build reads nothing in the two that are the PC renderer's and its libraries', so they are here empty)
+    for d in (os.path.join("gpu", "vk"), "third_party"):
+        os.makedirs(os.path.join(kit, "src", d), exist_ok=True)
+        with open(os.path.join(kit, "src", d, "README.md"), "w") as f:
+            f.write("In the PS5 kit this folder has only what the player's build reads (third_party: the fonts the button prompts are "
+                    "drawn from): the console's renderer is compiled already (obj/), and the translation reads host/ and game/.\n")
 
     # ---- the title folder's own files ----
     for n in os.listdir(os.path.join(ROOT, "ps5", "sce_sys")):
@@ -186,7 +211,11 @@ printf '%s\0' "${radv_link_inputs[@]}"
                          "-isystem", "{kit}/sdk/target/include/c++/v1", "-isystem", "{kit}/sdk/target/include",
                          "-fno-stack-protector", "-fno-plt", "-femulated-tls", "-fdenormal-fp-math=ieee"],
         "game_flags": [game_placed(x) for x in game[2]],
-        "game_files": ["a64_table.c", "a64_hooks.c", "a64_suyu.c", "a64_stubs.c", "hos_image.c", "nvn2_exports.c"],
+        "game_files": b.GAME_FILES,
+        # (the lifted units, LLVM IR; the hot ones with hot_opt in place of -O1; the lift's options for the console)
+        "ir_flags": b.IR_FLAGS,
+        "hot_opt": b.HOT_OPT,
+        "lift_options": b.LIFT_OPTIONS,
         "objects": kept,
         "link": flags,
     }
@@ -209,7 +238,8 @@ Built from PS5_Longshot %s. No part of it comes from a game.
 | lib/libzstd.a | zstd | BSD-3-Clause |
 | lib/libclang_rt.builtins-x86_64.a | LLVM compiler-rt | Apache-2.0 with LLVM exceptions |
 | sdk/, link/, obj/app_crt.o, title/sce_module/libc.prx | ps5-payload-sdk and PS5_Vulkan's platform layer | GPL-3.0 |
-| src/ | Longshot's lifter (nx2), runtime sources (host) and a64-kit | GPL-3.0 |
+| lib/liblongshot_rs.a | Longshot's game code in Rust (game/crates) with Rust's standard library | GPL-3.0 (Rust's: MIT or Apache-2.0) |
+| src/, rt/, tools/bin/longshot-builder | Longshot's runtime sources (host, game), the translation's runtime (builder/rt) and its builder | GPL-3.0 |
 | (not in the kit) the amiibo catalogue | AmiiboAPI (N3evin), downloaded on the player's PC at build time with Download amiibo, not shipped | MIT |
 
 The sources are in the PS5_Longshot repository at the revision above and in the projects named.

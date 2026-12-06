@@ -16,6 +16,7 @@ folder that stands for user/amiibo:
     python -I -B tests/test_amiibo_core.py [--cc gcc]
 """
 import argparse
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -40,11 +41,12 @@ def check_seed_keys():
     """the keys amiibo_load_options reads are the ones the menu writes: ini_key of the three rows (their names, lower case,
     spaces as _) and save()'s amiibo_figure_id=; and hos_main.c seeds the core from the options file before the game runs"""
     menu = (ROOT / "gpu" / "vk" / "vk_menu.cpp").read_text(encoding="utf-8")
+    module = (ROOT / "gpu" / "vk" / "menu" / "amiibo.cpp").read_text(encoding="utf-8")   # (the tab's rows: a menu module)
     core = (ROOT / "host" / "amiibo_core.c").read_text(encoding="utf-8")
     for row, key in (("Amiibo emulation", "amiibo_emulation"), ("Random tag ID", "random_tag_id"),
                      ("Touch when the game asks", "touch_when_the_game_asks")):
-        need('{TAB_AMIIBO, "%s", &opts.' % row in menu, "the Amiibo tab has the row " + row)
-        need(row.lower().replace(" ", "_") == key and '"%s="' % key in core, "the core reads %s= (the row %s)" % (key, row))
+        need(re.search(r'\.key = "%s",\s*\.label = "%s",' % (key, re.escape(row)), module), "the Amiibo tab has the row " + row)
+        need('"%s="' % key in core, "the core reads %s= (the row %s)" % (key, row))
     need('"amiibo_figure_id=%s\\n", opts.amiibo_id' in menu and '"amiibo_figure_id="' in core, "amiibo_figure_id=")
     main_c = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
     at = main_c.find("amiibo_load_options(hos_options_file());")

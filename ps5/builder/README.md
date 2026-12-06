@@ -1,18 +1,19 @@
 # PS5 Longshot Plus Builder
 
 A desktop tool: a player chooses their own game file and gets the PS5 title folder (`PPSA99198`) to copy to
-`/data/homebrew` on the console. Nothing has to be installed: the package carries its own Python, compiler and kit.
+`/data/homebrew` on the console. Nothing has to be installed: the package carries its own Python, compiler, translator
+(upstream's `longshot-builder`) and kit.
 
 | File | What it is |
 |---|---|
-| `build_kit.sh` | The kit from a fresh clone on Linux, with no game: fetches and builds RADV, FFmpeg, the SDK and the rest at pinned revisions, compiles the runtime and the renderer (`ps5/build.py --kit`), runs `make_kit.py`. |
+| `build_kit.sh` | The kit from a fresh clone on Linux, with no game: fetches and builds RADV, FFmpeg, the SDK and the rest at pinned revisions, builds the game's Rust for the console (`ps5/tools/build-rust.sh`) and the translator, compiles the runtime and the renderer (`ps5/build.py --kit`), runs `make_kit.py`. |
 | `make_kit.py` | Lays the kit out in `dist/kit`: everything of the title that is not made from the game, compiled already. No game content. |
-| `pipeline.py` | The build: the game's program read out of the `.nup`, translated to C, compiled, linked with the kit, signed, laid out. Python only, the same on every system. `--game --out --model base|pro [--memory GB] [--jobs N]`; `--check` checks the builder's own parts with no game. |
-| `game_data.py`, `data_packs.py` | Step 7, the game's data: packs with per-group indexes and the `Data.idx` manifest (the default), or loose files with `--data-folder` (`docs/ps5-data-packs.md`). |
+| `pipeline.py` | The build: the game's program read out of the `.nup` and translated to LLVM IR (both by `longshot-builder`, for the console's guest window: the kit's `lift_options`), compiled, linked with the kit, signed, laid out; then the two shader lists (`shader_lists.py`, `longshot-builder dev console-lists`), the game's data (step 7) and the amiibo (step 8, with `--amiibo`). `--game --out --model base|pro [--memory GB] [--jobs N]`; `--check` checks the builder's own parts with no game. |
+| `game_data.py`, `data_packs.py` | Step 7, the game's data (`nup.py` reads the `.nup`): packs with per-group indexes and the `Data.idx` manifest (the default), or loose files with `--data-folder` (`docs/ps5-data-packs.md`). |
 | `known_gpu_hangs.txt` | The shaders known to hang the PS5's GPU, a program key a line: written into the title folder's `longshot_env.txt` as `RX_VK_GPU_SKIP=<key>,...`, so the game leaves them out (what they draw there is missing). `--no-known-skips`, or the window's *Skip shaders known to hang the GPU* turned off, leaves the line out. A shader the Debug tab's *GPU freeze shader* names (`logs/crash_trace.txt`) is added here as a line, with where it froze. |
 | `app.py` | The window (PyQt6): game file, output folder, the console's model, Build, the five steps, a progress bar, the log, Stop, and Send to PS5 over FTP. Runs `pipeline.py` as a process. `--self-test` opens it and runs the check. |
-| `package.py` | The packages, both made on Linux: `--system linux-x64` an AppImage, `--system windows-x64` a portable folder in a zip (cross-built). python-build-standalone, llvm-mingw's LLVM (its clang has the PS5 target), `ps5-native-tool` and the lifter's helper library for the system, the kit. Every download is checked by SHA-256. |
-| `launcher.c` | Windows: `PS5LongshotPlusBuilder.exe`, the portable folder's start. No installer. |
+| `package.py` | The packages, both made on Linux: `--system linux-x64` an AppImage, `--system windows-x64` a portable folder in a zip (cross-built). python-build-standalone, llvm-mingw's LLVM (its clang has the PS5 target), `ps5-native-tool` and `longshot-builder` for the system (cargo; Windows for `x86_64-pc-windows-gnullvm`), the kit. Every download is checked by SHA-256. |
+| `launcher.c` | Windows: `LongshotPS5Builder.exe`, the portable folder's start. No installer. |
 
 ```
 bash ps5/builder/build_kit.sh                                  # the kit (30 to 60 minutes the first time)
@@ -36,6 +37,30 @@ artifacts: a rehearsal. No game file is used anywhere in it.
 The Windows package is a folder: unpack the zip anywhere and start `PS5LongshotPlusBuilder.exe`. It is not one file: the
 compiler, Python and the kit are 880 MB unpacked, and a single self-unpacking program would unpack them at every start.
 
+## On upstream's Rust builder (2026-11-28)
+
+Upstream replaced its Python lifter (`nx2/`) with `longshot-builder` (Rust), which writes LLVM IR. This builder follows:
+
+| Step | Before | Now |
+|---|---|---|
+| Reading the game | `nx2/nup.py` (Python, with the `zbic` helper library) | `longshot-builder dev image` |
+| Translating | `nx2/lift.py` to C, with the `a64emit` helper library | `longshot-builder dev lift --memory-base 0x1000000000 --dirty-pages 16777216` to IR |
+| Compiling | 30-odd chunks of C, the giants cut by `nx2/split_giants.py` | the lift's ~500 units of IR as they are (the lifter cuts them by cost) |
+| Linking | the kit's objects | the same, and `lib/liblongshot_rs.a`: the game's Rust, with Rust's standard library built for emulated thread-local storage |
+| Shader lists | `nx2/shader_census.py`, `nx2/pipeline_states.py` | `longshot-builder dev console-lists` (a command added here) |
+| Button prompts | none: the Switch's icons | the same command with `--prompts-work`: `prompts/` in the title folder, the controllers' icons drawn into the game's own font and textures (the DualSense's by default) |
+
+The kit's objects are compiled with no game, so with no lift: against a copy of the lift's runtime and of the
+`a64_config.h` those options make it write (`ps5/build.py` `KIT_CONFIG`). `pipeline.py` stops a build whose lift wrote
+another.
+
+Measured here (2026-11-28, an arm64 Linux container, 10 cores, 7 GB of memory, `--memory 5 --jobs 4`, the real `.nup`):
+see "State" below. **Not measured yet:** the memory the translation takes by its threads (within `--memory` it is one
+thread for each 2 GB, a guess), the packages (`package.py` was changed and compiles as Python, but no AppImage or zip
+was made from this tree), and anything on Windows.
+
+The figures in the next section are the Python lifter's and the C chunks': kept for the record until measured again.
+
 ## Memory
 
 **Memory to use** in the window (`--memory GB`; Automatic: what is free, read again as the build goes) is what the build keeps
@@ -46,7 +71,7 @@ Measured on Zelda's real game (`.nup`), the PSS of the builder and every process
 
 | | v0.1.4 (Automatic) | now, Automatic | now, within 3 GB | now, within 2 GB |
 |---|---|---|---|---|
-| Translating it to C | 11.7 GB (7 workers; 5.05 GB with one) | 6.4 GB (9 workers, as the free memory allowed), 4 min | 1.83 GB, 9.5 min (one process) | 1.82 GB (one process) |
+| Translating the game's code | 11.7 GB (7 workers; 5.05 GB with one) | 6.4 GB (9 workers, as the free memory allowed), 4 min | 1.83 GB, 9.5 min (one process) | 1.82 GB (one process) |
 | Compiling for the console | 16.5 GB, then a compiler killed for want of memory | 16.7 GB of the ~19 GB free, 16 min, none killed | 2.43 GB, 69 min (2 at once, parts of ~1.3 GB) | 1.94 GB, 121 min (1 at once, parts of ~0.9 GB) |
 | Linking, making the title folder (~1 minute) | 2.1-2.3 GB, then 3.0 GB for ~30 s | the same | the same | the same |
 | Listing the game's shaders | 1.1-1.3 GB | the same | the same | the same |
@@ -84,7 +109,7 @@ forest test for its 230 s with 2.0 GB free at the least and no fault. A start as
 shows the title reading the folder's `longshot_env.txt`; the 512-texel line's effect in play was not measured in that
 start (a test run's own switches file takes the place of `longshot_env.txt`, and a player's file may not script input).
 
-## State (2026-11-16)
+## State (2026-11-16, the Python lifter's builder)
 
 - **The kit from a fresh clone** (`build_kit.sh`, no game) has the same runtime objects as a whole build's, but for the
   version stamp. An AppImage made from it built a title from the game's `exefs`; that title has not run on the console

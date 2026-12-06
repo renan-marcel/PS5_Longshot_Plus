@@ -60,7 +60,9 @@ using namespace mkwvk;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL %d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 int main() {
     const uint64_t heap = HEAP_BASE, end = SPACE_END;
-    CHECK(sizeof kPageWindows / sizeof kPageWindows[0] == 2);
+    CHECK(sizeof kPageWindows / sizeof kPageWindows[0] == 3);
+    const PageWindow& v = kPageWindows[2];   // (NVN's virtual pools, from 1 TB on both platforms: host/nvn_native.c VBASE)
+    CHECK(v.base == 0x10000000000ull && v.bytes == 4ull << 30);
     const PageWindow& a = kPageWindows[0];
     const PageWindow& b = kPageWindows[1];
     CHECK(a.base == heap);                    // (window one: from the heap's base)
@@ -69,7 +71,7 @@ int main() {
     // (the shaders' own constants, which index the same table)
     CHECK(a.base == S_BASE && a.bytes == S_BYTES && b.base == S_BASE2 && b.bytes == S_BYTES2);
     CHECK(a.first == 0 && b.first == a.bytes >> 12);
-    CHECK(kPageTableEntries == (a.bytes + b.bytes) >> 12);
+    CHECK(v.first == (a.bytes + b.bytes) >> 12 && kPageTableEntries == (a.bytes + b.bytes + v.bytes) >> 12);
     CHECK(page_table_outside(heap, heap + 0x1000) == 0);
     CHECK(page_table_outside(heap - 0x1000, heap) == 0x1000);
     CHECK(page_table_outside(end - 0x1000, end) == 0);

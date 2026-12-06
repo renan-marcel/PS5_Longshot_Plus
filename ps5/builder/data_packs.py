@@ -2,7 +2,7 @@
 (docs/ps5-data-packs.md), so a drive with large clusters (exFAT: 128-256 KB) holds 26 GB of game files in 26 GB, not 62,
 and a copy to the console moves 53 files, not 186,583.
 
-Nothing is compressed: each game file is in its pack byte for byte as nx2/nup.py extracts it. The console's reader is
+Nothing is compressed: each game file is in its pack byte for byte as ps5/builder/nup.py extracts it. The console's reader is
 host/ps5/pak_romfs.c; this file is the writer (the builder's step 7, ps5/builder/game_data.py) and a reference reader for
 the checks (tests/test_ps5_data_packs.py, tests/test_pak_romfs.py).
 
@@ -66,7 +66,7 @@ def fnv(path):
 
 
 def zstd_start(head):
-    """(nx2/nup.py's) whether a file starts as zstd data: a frame, or a skippable frame"""
+    """(ps5/builder/nup.py's) whether a file starts as zstd data: a frame, or a skippable frame"""
     return head == ZSTD or (len(head) == 4 and head[1:] == b"\x2a\x4d\x18" and head[0] & 0xf0 == 0x50)
 
 

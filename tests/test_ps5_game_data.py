@@ -17,7 +17,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "nx2"))
+sys.path.insert(0, str(ROOT / "ps5" / "builder"))   # (the .nup reader of the PS5 data step)
 import nup  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("game_data_under_test", ROOT / "ps5" / "builder" / "game_data.py")
@@ -208,7 +208,7 @@ class Console(unittest.TestCase):
     def test_the_title_folder_data_is_the_romfs(self):
         text = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
         block = text[text.index("#ifdef __PROSPERO__\n                /* (PS5) the title folder"):]
-        block = block[:block.index("#elif")]
+        block = block[:block.index("#else")]
         self.assertIn('SEP_S "Data"', block)
         self.assertIn("hos_romfs_dir = beside_data", block)
         self.assertIn('"' + game_data.DATA_MARK + '"', block)

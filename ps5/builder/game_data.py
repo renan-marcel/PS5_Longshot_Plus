@@ -1,7 +1,7 @@
 """PS5: the game's whole romfs into the title folder, so the console reads every game file from there (host/hos_main.c) and
 never opens the .nup.
 
-    python -I ps5/builder/game_data.py --src <folder with nx2/> --app <title folder> (--nup <game.nup> | --romfs <folder>)
+    python -I ps5/builder/game_data.py --src <the kit's src> --app <title folder> (--nup <game.nup> | --romfs <folder>)
         [--folder]
 
 By default as packs (ps5/builder/data_packs.py, docs/ps5-data-packs.md): Data/<Top>.pak, a pack per top folder of the
@@ -9,7 +9,7 @@ romfs in parts of at most 4 GiB, written straight from the .nup (no extracted co
 Nothing is compressed. 53 files of 24.4 GiB on any drive, where 186,583 loose files take 62.5 GiB on exFAT's 256 KB
 clusters. A pack already whole from a stopped build of the same game file is kept.
 
---folder: as plain files in Data/ (for mods and tests): the newest title's romfs is extracted (nx2/nup.py extract) into a
+--folder: as plain files in Data/ (for mods and tests): the newest title's romfs is extracted (ps5/builder/nup.py extract) into a
 folder beside the title folder, on the same drive, then moved in as <title>/Data. A build stopped part way goes on from
 where it stopped: files already written whole are kept.
 
@@ -361,7 +361,7 @@ def prefetch_map(app):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--src", required=True, help="the folder with nx2/ (the kit's src)")
+    ap.add_argument("--src", required=True, help="the kit's src (kept for the pipeline's call; the .nup reader is ps5/builder/nup.py)")
     ap.add_argument("--app", required=True, help="the title folder")
     game = ap.add_mutually_exclusive_group(required=True)
     game.add_argument("--nup")
@@ -369,8 +369,7 @@ def main():
     ap.add_argument("--folder", action="store_true", help="the game's data as loose files in Data/, not packs")
     ap.add_argument("--pack-limit", type=int, default=data_packs.LIMIT, help=argparse.SUPPRESS)   # (the checks' small packs)
     a = ap.parse_args()
-    sys.path.insert(0, os.path.join(a.src, "nx2"))
-    import nup
+    import nup   # (ps5/builder/nup.py, beside this file: the .nup reader of the PS5's data step)
     mark = os.path.join(a.app, DATA_MARK)
     stamp = stamp_of(a.nup or a.romfs)
     if not a.folder:   # (and the packs' format: a folder of an older format is made again, not kept as whole)

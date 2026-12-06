@@ -173,7 +173,9 @@ def main():
     need("asset_prefetch_open(path, fd, base, size);" in posix and "asset_prefetch_read(fd, f->base, f->size, from, buf, want)" in posix
          and posix.count("asset_prefetch_disk(fd, f->base, done") == 2, "win32_posix.c's file calls tell the module")
     main_c = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
-    need("asset_prefetch_init(dir);" in main_c and "asset_prefetch_scene(map);" in main_c, "hos_main.c starts it and tells the scene")
+    tools_c = (ROOT / "game" / "oot_tools.c").read_text(encoding="utf-8")   # (the scene's change: the game's side)
+    need("asset_prefetch_init(dir);" in main_c and "asset_prefetch_scene(map);" in tools_c,
+         "hos_main.c starts it and game/oot_tools.c tells the scene")
     need('"asset_deps.py"' in (ROOT / "ps5" / "builder" / "package.py").read_text(encoding="utf-8"), "the builder ships asset_deps.py")
     need("prefetch_map(a.app)" in (ROOT / "ps5" / "builder" / "game_data.py").read_text(encoding="utf-8"), "step 7 makes Data.deps")
     print("PASS: measuring, learning, reading ahead, letting go, the cap and the memory floor")
