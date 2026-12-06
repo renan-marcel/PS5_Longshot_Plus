@@ -16,6 +16,7 @@ static inline uint64_t zone_now_ms(void) {
 
 __attribute__((weak)) volatile uint64_t g_zone_boost_until_ms = 0;
 __attribute__((weak)) volatile uint64_t g_last_draw_key = 0;
+__attribute__((weak)) volatile int      g_last_draw_is_compute = 0;
 __attribute__((weak)) volatile uint64_t g_last_stage0_key = 0;
 __attribute__((weak)) volatile uint64_t g_last_stage1_key = 0;
 __attribute__((weak)) volatile uint64_t g_last_gfx_key = 0;

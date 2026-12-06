@@ -4758,6 +4758,35 @@ void checkpoints_report() {
     }
 }
 
+/// (longshot, host/ps5/win32_ps5.c memory_floor_watch: no frame for 2 s) With the buffer markers on (RX_VK_CHECKPOINTS=1),
+/// the program the GPU is running now, read from the markers in host memory while the process still lives: the work after
+/// the last marker whose earlier work all finished. The program last recorded (g_last_draw_key) is the CPU's, often a frame
+/// ahead of the GPU: a PS5 freeze named graphics b7914ae65792d0c8, a program every frame draws, which left out turned the
+/// screen black. 0: no markers, or the GPU is past them all, or what runs is no program (an upload, a sync); line says what
+/// was read either way
+extern "C" uint64_t rx_vk_gpu_running_program(char* line, size_t cap) {
+    if (line && cap) line[0] = 0;
+    if (!marker_words) return 0;
+    const uint32_t n = checkpoint_n.load(), first = n > 0xFFFF ? n - 0xFFFF : 1;
+    uint32_t last_done = 0, reached = 0;
+    for (uint32_t s = first; s && s <= n; s++) {
+        const uint32_t i = (s - 1) & 0xFFFF;
+        reached += marker_words[2 * i] == s;
+        if (marker_words[2 * i + 1] == s) last_done = s;
+    }
+    if (!last_done) {
+        if (line) snprintf(line, cap, "markers: %u set, %u reached, none finished", n, reached);
+        return 0;
+    }
+    const Checkpoint& k = checkpoints[(last_done - 1) & 0xFFFF];
+    const bool program = k.kind == 'd' || k.kind == 'c' || k.kind == 'i';
+    if (line)
+        snprintf(line, cap, "markers: %u set, %u reached; the GPU runs marker %u, %s %016llx (frame %llu)%s", n, reached,
+                 last_done, checkpoint_kind(k.kind), (unsigned long long)k.prog, (unsigned long long)k.frame,
+                 last_done == n ? ", the last set: the GPU may be past it" : "");
+    return program && last_done != n ? k.prog : 0;
+}
+
 namespace {
 
 // ---- the open render pass ----
@@ -7585,8 +7614,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (told++ < 8) logf("vk: draws of program %016llx left out (the Debug tab's skipped shaders)", (unsigned long long)cp->key);
         return;
     }
-    __atomic_store_n(&g_last_draw_key, cp->key & ~(1ULL << 63), __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_gfx_key, cp->key & ~(1ULL << 63), __ATOMIC_RELAXED);
+    if (!cp->seen_noted.exchange(true, std::memory_order_relaxed)) gpu_skip::note_drawn(cp->key, presents_now);
+    __atomic_store_n(&g_last_draw_is_compute, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_draw_key, cp->key, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_gfx_key, cp->key, __ATOMIC_RELAXED);
     uint64_t gfx_s0 = 0ULL, gfx_s1 = 0ULL;
     {
         const std::string ck = program_code_keys(s);
@@ -10503,8 +10534,11 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
         if (told++ < 8) logf("vk: dispatches of program %016llx left out (the Debug tab's skipped shaders)", (unsigned long long)cp->key);
         return;
     }
-    __atomic_store_n(&g_last_draw_key, cp->key | (1ULL << 63), __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_cs_key, cp->key & ~(1ULL << 63), __ATOMIC_RELAXED);
+    if (!cp->seen_noted.exchange(true, std::memory_order_relaxed))
+        gpu_skip::note_drawn(cp->key, __atomic_load_n(&g_last_present_seen, __ATOMIC_RELAXED));
+    __atomic_store_n(&g_last_draw_is_compute, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_draw_key, cp->key, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_last_cs_key, cp->key, __ATOMIC_RELAXED);
     {   // (longshot, RX_VK_SKIP_PROG=<key prefix,...>: those programs' dispatches left out, for diagnosis)
         static const char* skip = getenv("RX_VK_SKIP_PROG");
         if (skip) {

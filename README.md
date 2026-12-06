@@ -188,7 +188,7 @@ Tabs: **Graphics**, **Audio**, **Gameplay**, **Controls**, **Amiibo**, **Debug**
 | Microphone (Audio) | The DualSense's microphone, with a level meter |
 | Show clock, memory graph (Gameplay) | Optional overlays |
 | Game language (Gameplay) | *Follow the console* or a fixed language; applies after a restart |
-| GPU freeze shader, Shader probe (Debug) | Name and skip a shader that froze the GPU |
+| GPU freeze shader, Shader probe (Debug) | On/Off: skip a shader new to the run that froze the GPU, saved at the freeze |
 
 Settings are saved in `longshot_options.ini`; delete it to go back to the defaults. DLSS, XeSS, Reflex, Anti-Lag,
 V-Sync, keyboard/mouse rows and Discord do not apply on the console.
@@ -277,8 +277,10 @@ After an update that changes the renderer, deleting `cache/` and `radv-shader-ca
 ## Known issues
 
 - **Monster Coliseum**: a compute shader (`53fcaee4dc45c6ee`) can hang the GPU. The builder leaves known hanging
-  shaders out by default (what they draw is missing). After a freeze, **Debug → GPU freeze shader** names the shader
-  and **Skip** leaves it out from then on.
+  shaders out by default (what they draw is missing). With **Debug → GPU freeze shader** on (the default), a shader
+  the GPU stops on is left out from then on and added to the list in `longshot_options.ini` at the freeze, so the next
+  start goes past it. Only a shader new to that run (first drawn in the last 600 frames) is left out: one that ran long
+  before without a freeze may be one the whole picture needs, and leaving it out turns the screen black.
 - **Base PS5 memory**: after long sessions with many area changes the title may close on purpose when free memory runs
   low, to protect your save. Start it again from the home screen. Saving before changing areas and using 1280x720
   helps.

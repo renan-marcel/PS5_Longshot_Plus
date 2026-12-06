@@ -1922,10 +1922,13 @@ Row rows[] = {
      "upscaler, the plain window scale without sharpening, the handheld profile, smaller textures, Intel's shaders "
      "one at a time and quick compute builds. The handheld profile applies after a restart."},
     // (longshot) the shader the GPU last stopped on and those left out: gpu_skip.h, freeze_suspect
-    {TAB_DEBUG, "GPU freeze shader", nullptr, 0, 0, 0, nullptr,
-     "On the PS5: the shader the GPU was running when an earlier run stopped presenting (logs/crash_trace.txt). Skip leaves "
-     "it out from now on, so the game goes on past the place it froze; what that shader draws or computes is then missing "
-     "there. Its values are written to the crash trace for a fix."},
+    {TAB_DEBUG, "GPU freeze shader", &opts.gpu_freeze_skip, 0, 1, 1, tx_onoff,
+     "On the PS5 (on by default): a shader the GPU stops on (no frame for 2 s, logs/crash_trace.txt) is left out from then on "
+     "and added to the list in longshot_options.ini at once, so from the next start the game goes on past the place it "
+     "froze; what that shader draws or computes is then missing there. Only a shader new to that run (first drawn in the "
+     "last 600 frames): one drawn for long before may be one the whole picture needs. Off, nothing is left out by a freeze. "
+     "Skipped shaders lists them and draws them again.",
+     nullptr, false, true},
     {TAB_DEBUG, "Skipped shaders", nullptr, 0, 0, 0, nullptr,
      "The shaders left out: yours from GPU freeze shader, kept in longshot_options.ini, and those the builder knows to hang "
      "the GPU (longshot_env.txt, marked build). Enter draws them all again; the builder's are left out again at the next start."},
@@ -2521,8 +2524,8 @@ void save() {
         // (2: game_speed below 2 was only ever the old default, see menu_init; 3: the mouse's buttons are bindings, see
         // host/nn_hid.c binds_load; 4: Descriptor reuse on by default, see menu_init and vk_draw.cpp desc_slotgen_on; 5: the
         // Menu shortcut "Insert, F1 or Esc" by default, see menu_init; 6: the Aspect ratio's 16:9 from before moves on a
-        // screen narrower than 16:9, see menu_init and host/hos_wide_size.h)
-        fprintf(f, "options_version=7\n");
+        // screen narrower than 16:9, see menu_init and host/hos_wide_size.h; 8: GPU freeze shader on by default, see menu_init)
+        fprintf(f, "options_version=8\n");
         fputs(others.c_str(), f);
         if (!can_bind()) fputs(kept.c_str(), f);
         for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the stick's and camera's rows, HOS_KEY_MOVE_*/CAM_*, have no pad_ line; the ocarina note rows do)
@@ -2649,7 +2652,7 @@ void share_finish() {
     menu_refresh = true;
 }
 bool is_share_row(const Row& r) { return !r.value && r.tab == TAB_DEBUG && !strcmp(r.name, "Save my pipeline list"); }
-bool is_freeze_row(const Row& r) { return !r.value && r.tab == TAB_DEBUG && !strcmp(r.name, "GPU freeze shader"); }
+bool is_freeze_row(const Row& r) { return r.value == &opts.gpu_freeze_skip; }
 bool is_skipped_row(const Row& r) { return !r.value && r.tab == TAB_DEBUG && !strcmp(r.name, "Skipped shaders"); }
 #ifdef __PROSPERO__
 extern "C" const char* hos_ps5_trace_path(void);   // (host/ps5/win32_ps5.c: logs/crash_trace.txt)
@@ -2672,11 +2675,6 @@ const gpu_skip::Freeze& freeze_suspect() {
     }();
     return f;
 }
-/// (the GPU freeze shader row's cell: None, Skip, Skipped)
-const char* freeze_cell() {
-    const gpu_skip::Freeze& f = freeze_suspect();
-    return !f.found ? "None" : gpu_skip::contains(f.key) ? "Skipped" : "Skip";
-}
 /// (the Skipped shaders row's cell: None, or how many with what Enter does)
 std::string skipped_cell() {
     const int n = gpu_skip::total();   // (the player's and the builder's)
@@ -2693,7 +2691,7 @@ const char* freeze_hint(const Row& r) {
         said = std::string("An earlier run stopped at frame ") + std::to_string(f.present) + " on " +
                (f.compute ? "compute" : "graphics") + " shader " + key +
                (gpu_skip::from_build_has(f.key) ? ": left out by the build (known to hang the GPU)."
-                : gpu_skip::contains(f.key) ? ": left out." : ". Skip leaves it out from now on.");
+                : gpu_skip::contains(f.key) ? ": left out." : ": not left out (a freeze leaves out only a shader new to that run, with this row on).");
         return said.c_str();
     }
     if (is_skipped_row(r) && gpu_skip::total()) {
@@ -3870,7 +3868,6 @@ void draw_debug_rows(ui::Ctx& c, float cx0, float cx1, float top, float bottom, 
         if (r.cheat == 0 || r.cheat == 1 || r.cheat == 7 || r.value) return halves_w + pad;
         if (is_share_row(r)) return ui::size_of(c.f.strong, px, "Not saved").x + (tight ? 56 : 60) * s;   // (Save, Saved, Not saved)
         if (is_laptop_row(r)) return ui::size_of(c.f.strong, px, "Applied").x + (tight ? 56 : 60) * s;   // (Apply, Applied)
-        if (is_freeze_row(r)) return ui::size_of(c.f.strong, px, "Skipped").x + (tight ? 56 : 60) * s;   // (None, Skip, Skipped)
         if (is_skipped_row(r)) return ui::size_of(c.f.strong, px, "Restore 32").x + (tight ? 56 : 60) * s;
         const std::string v = r.cheat == 11 ? "1.25x" : cheat_value(r.cheat);   // (Movement speed: its widest, the cell kept still)
         const char* const says = cheat_button_text(r.cheat);
@@ -3947,8 +3944,6 @@ void draw_debug_rows(ui::Ctx& c, float cx0, float cx1, float top, float bottom, 
             choice_cell(c, va, vb, share_value.empty() ? "Save" : share_value, selected, false, false);
         } else if (is_laptop_row(r)) {
             choice_cell(c, va, vb, laptop_applied ? "Applied" : "Apply", selected, false, false);
-        } else if (is_freeze_row(r)) {
-            choice_cell(c, va, vb, freeze_cell(), selected, false, false);
         } else if (is_skipped_row(r)) {
             choice_cell(c, va, vb, skipped_cell(), selected, false, false);
         } else if (r.cheat == 0 || r.cheat == 1 || r.cheat == 7) {
@@ -5793,6 +5788,9 @@ void menu_init() {
         // (Descriptor reuse is on by default from options_version 4: a file from before wrote its 0 whether chosen or not, as
         // the off default it then was; fewer stutters and a better 1% low in the field, the flash checks clean, 2026-11-10)
         if (version < 4) opts.descriptor_reuse = 1;
+        // (longshot: GPU freeze shader is on by default from options_version 8: a file from before wrote its 0, the off
+        // default it then was, whether chosen or not)
+        if (version < 8) opts.gpu_freeze_skip = 1;
 #ifdef __PROSPERO__
         // (PS5: Frame generation is the row's from options_version 7. Until then the console set 2x at every start, over
         // the file (host/hos_main.c), and a file from before wrote its 0 whether chosen or not: 2x for it too, as it played)
@@ -7046,11 +7044,7 @@ void menu_tick() {
             else if (press[7] && is_fps_dev_row(r)) cur_tab = TAB_FPS_DEV, tab_selected[TAB_FPS_DEV] = 0, press[7] = false, changed = true;
             else if (press[7] && is_share_row(r)) share_pipeline_list(), press[7] = false, changed = true;
             else if (press[7] && is_laptop_row(r)) weak_laptop_apply(), press[7] = false, changed = true;
-            else if (press[7] && is_freeze_row(r)) {   // (the shader the GPU last stopped on: left out from now on, and saved)
-                const uint64_t key = freeze_suspect().key;   // (one the build leaves out already is not added to the ini)
-                if (freeze_suspect().found && !gpu_skip::contains(key) && gpu_skip::add(key)) save();
-                press[7] = false, changed = true;
-            } else if (press[7] && is_skipped_row(r)) {   // (every one drawn again)
+            else if (press[7] && is_skipped_row(r)) {   // (every one drawn again)
                 if (gpu_skip::total()) gpu_skip::restore_all(), save();   // (the builder's too, until the next start)
                 press[7] = false, changed = true;
             }
@@ -7188,3 +7182,24 @@ void menu_record_image(VkCommandBuffer cmd, VkImage image, VkImageView view, uin
 }
 
 } // namespace mkwvk
+
+/// (longshot, host/ps5/win32_ps5.c memory_floor_watch: the watchdog's thread, when no frame came for 2 s) The GPU freeze
+/// shader row on: the program the GPU stopped on left out at once, so a GPU only slow on it goes on, and saved at once:
+/// not by menu_tick, whose thread may be the one waiting on the stopped GPU, and before the game ends. 1 when it was added
+extern "C" int rx_vk_gpu_freeze_caught(uint64_t key) {
+    if (!mkwvk::opts.gpu_freeze_skip || !key) return 0;
+    const int64_t now = __atomic_load_n(&g_last_present_seen, __ATOMIC_RELAXED);
+    if (!gpu_skip::new_to_run(key, now)) {   // (the last drawn, not new: likely not the one that stopped the GPU, gpu_skip.h)
+        mkwvk::logf("vk: GPU freeze on program %016llx, first drawn at frame %lld (now %lld): not left out, it ran long before "
+                    "without stopping the GPU", (unsigned long long)key, (long long)gpu_skip::drawn_since(key), (long long)now);
+        return 0;
+    }
+    if (!gpu_skip::skip_freeze(key)) return 0;
+    mkwvk::save();
+    return 1;
+}
+/// (longshot, vk_replay.cpp device_lost: a lost device, or the hang watch ending the game) the same for the program last
+/// drawn or dispatched, before the process ends
+extern "C" int rx_vk_gpu_lost_caught(void) {
+    return rx_vk_gpu_freeze_caught(__atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED));
+}

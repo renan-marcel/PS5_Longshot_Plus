@@ -3833,7 +3833,9 @@ uint64_t vk_retirement_value() {
 /// submission completed again, so no capture or staging arena was let go, and system memory filled until the window was
 /// closed (issue 1275: captures kept 25 -> 6527, staging 256 -> 1408 MB). Now the report once (a thread that sees the loss
 /// too waits for it, instead of ending the process before it is written), then the process ends as replay_fatal does
+extern "C" int rx_vk_gpu_lost_caught(void);   // (vk_menu.cpp: the Debug tab's GPU freeze shader)
 [[noreturn]] void device_lost(const char* why) {
+    rx_vk_gpu_lost_caught();   // (longshot: on, the program last drawn left out and saved before the game ends)
     static std::once_flag once;
     std::call_once(once, checkpoints_report);
     replay_fatal(why ? why

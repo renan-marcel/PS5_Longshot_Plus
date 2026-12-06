@@ -190,7 +190,7 @@ Abas: **Graphics**, **Audio**, **Gameplay**, **Controls**, **Amiibo**, **Debug**
 | Microphone (Audio) | O microfone do DualSense, com medidor de nível |
 | Show clock, gráfico de memória (Gameplay) | Sobreposições opcionais |
 | Game language (Gameplay) | *Follow the console* ou um idioma fixo; vale após reiniciar |
-| GPU freeze shader, Shader probe (Debug) | Identificam e pulam um shader que travou a GPU |
+| GPU freeze shader, Shader probe (Debug) | Liga/desliga: pula um shader novo na sessão que travou a GPU, salvo no travamento |
 
 As configurações ficam em `longshot_options.ini`; apague-o para voltar ao padrão. DLSS, XeSS, Reflex, Anti-Lag,
 V-Sync, as linhas de teclado e mouse e o Discord não se aplicam ao console.
@@ -281,8 +281,11 @@ Depois de uma atualização que muda o renderizador, apagar `cache/` e `radv-sha
 ## Problemas conhecidos
 
 - **Monster Coliseum**: um compute shader (`53fcaee4dc45c6ee`) pode travar a GPU. O builder deixa de fora os shaders
-  conhecidos por travar (o que eles desenham fica faltando). Depois de um travamento, **Debug → GPU freeze shader**
-  mostra o shader e **Skip** o deixa de fora dali em diante.
+  conhecidos por travar (o que eles desenham fica faltando). Com **Debug → GPU freeze shader** ligado (o padrão),
+  um shader em que a GPU trava fica de fora dali em diante e entra na lista do `longshot_options.ini` no próprio
+  travamento, então a próxima inicialização passa por ali. Só um shader novo naquela sessão (desenhado pela primeira vez
+  nos últimos 600 frames) fica de fora: um que já rodava há muito tempo sem travar pode ser um que a imagem toda precisa,
+  e pulá-lo deixa a tela preta.
 - **Memória no PS5 base**: em sessões longas com muitas trocas de área, o título pode fechar de propósito quando a
   memória livre fica baixa, para proteger seu save. Inicie de novo pela tela inicial. Salvar antes de trocar de área e
   usar 1280x720 ajuda.

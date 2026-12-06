@@ -1439,9 +1439,8 @@ static const char *const trace_paths[2] = {"/data/homebrew/PPSA99198/logs/crash_
                                            "/data/longshot/PPSA99198/logs/crash_trace.txt"};
 static void ps5_write_crash_trace(const char *reason, uint64_t room_mb) {
     char buf[512];
-    uint64_t raw_key = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
-    int is_comp = (raw_key >> 63) ? 1 : 0;
-    uint64_t pkey = raw_key & ~(1ULL << 63);
+    uint64_t pkey = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+    int is_comp = __atomic_load_n(&g_last_draw_is_compute, __ATOMIC_RELAXED) ? 1 : 0;
     uint64_t gfx_key = __atomic_load_n(&g_last_gfx_key, __ATOMIC_RELAXED);
     uint64_t gfx_s0 = __atomic_load_n(&g_last_gfx_stage0, __ATOMIC_RELAXED);
     uint64_t gfx_s1 = __atomic_load_n(&g_last_gfx_stage1, __ATOMIC_RELAXED);
@@ -1494,7 +1493,8 @@ void hos_ps5_bug_report(const char *kind, const char *reason, const char *detail
     const char *asset_prefetch_scene_now(void);
     int hos_longshot_env_read(void);   /* (host/hos_main.c) */
     const char *scene = asset_prefetch_scene_now();
-    const uint64_t raw = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+    const uint64_t pkey = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+    const int is_comp = __atomic_load_n(&g_last_draw_is_compute, __ATOMIC_RELAXED);
     snprintf(facts, sizeof facts,
              "Version: %s\nScene: %s\nFree memory: %llu MiB (the last the watchdog saw)\nFrames shown: %lld\n"
              "Last graphics program: %016llx (stages %016llx, %016llx)\nLast compute program: %016llx\n"
@@ -1506,7 +1506,7 @@ void hos_ps5_bug_report(const char *kind, const char *reason, const char *detail
              (unsigned long long)__atomic_load_n(&g_last_gfx_stage0, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&g_last_gfx_stage1, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&g_last_cs_key, __ATOMIC_RELAXED),
-             (unsigned long long)(raw & ~(1ull << 63)), (raw >> 63) ? "compute" : "graphics",
+             (unsigned long long)pkey, is_comp ? "compute" : "graphics",
              (unsigned long long)(floor_bytes() >> 20),
              hos_longshot_env_read() ? "read" : "not found (the PS5 profile's safe values were used)");
     if (hos_ps5_bug_report_write(title, kind ? kind : "crash", reason, detail, facts, made, sizeof made))
@@ -1624,9 +1624,41 @@ static void *memory_floor_watch(void *unused) {
             last_seen_p = cur_p;
             last_progress_ms = now_t;
             hang_logged = 0;
+        } else if (cur_p > 30 && hang_logged >= 1 && hang_logged <= 2 &&
+                   (now_t - last_progress_ms) >= (hang_logged == 1 ? 6000ULL : 15000ULL)) {
+            /* (longshot) the markers read again 6 and 15 s into the freeze: the same marker, the GPU stopped (a fault, a loop
+               that never ends); a later one, the GPU still working through something very long (a draw or dispatch with a
+               count far past what it should be) */
+            extern uint64_t rx_vk_gpu_running_program(char *line, size_t cap) __attribute__((weak));
+            static char again[256 + 24];
+            snprintf(again, 24, "[PS5-MARKERS +%2us]  ", hang_logged == 1 ? 6u : 15u);
+            const size_t at = strlen(again);
+            if (rx_vk_gpu_running_program) rx_vk_gpu_running_program(again + at, sizeof again - at);
+            if (again[at]) {
+                hos_ps5_trace_note(again);
+                hos_log("[ps5] GPU freeze, later: %s", again);
+            }
+            hang_logged++;
         } else if (cur_p > 30 && !hang_logged && (now_t - last_progress_ms) >= 2000ULL) {
             hang_logged = 1;
             ps5_write_crash_trace("GPU_FREEZE_2S", room >> 20);
+            {   /* (the Debug tab's GPU freeze shader on: the program it stopped on left out from now on, gpu/vk/vk_menu.cpp) */
+                extern int rx_vk_gpu_freeze_caught(uint64_t key) __attribute__((weak));
+                extern uint64_t rx_vk_gpu_running_program(char *line, size_t cap) __attribute__((weak));
+                /* (with the buffer markers, RX_VK_CHECKPOINTS=1: the program the GPU runs, not the one the CPU recorded
+                   last, which is often a frame ahead: gpu/vk/vk_draw.cpp) */
+                static char marks[256 + 16];
+                const uint64_t running = rx_vk_gpu_running_program ? rx_vk_gpu_running_program(marks + 16, sizeof marks - 16) : 0;
+                if (marks[16]) {
+                    memcpy(marks, "[PS5-MARKERS]   ", 16);
+                    hos_ps5_trace_note(marks);
+                    hos_log("[ps5] GPU freeze: %s", marks + 16);
+                }
+                const uint64_t key = running ? running : __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+                if (rx_vk_gpu_freeze_caught && rx_vk_gpu_freeze_caught(key))
+                    hos_log("[ps5] GPU freeze: program %016llx left out from now on (the Debug tab's GPU freeze shader is on)",
+                            (unsigned long long)key);
+            }
             hos_ps5_bug_report("freeze", "GPU_FREEZE_2S", "no frame for 2 s (the GPU stopped, or the game waits on it)");
             /* (and what the last watched dispatch was given, when the probe watches a program: RX_VK_PROBE_PROG, or the
                program of the last freeze; gpu/vk/vk_draw.cpp probe_dispatch) */
