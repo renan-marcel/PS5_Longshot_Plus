@@ -160,12 +160,14 @@ console also runs on a Pro, in the base console's mode.
 | | PS5 / PS5 Slim (`base`) | PS5 Pro (`pro`) |
 |---|---|---|
 | Kernel profile (`attribute3`) | `0x140040` | `0x8540040` (high CPU frequency) |
-| Largest texture (`RX_VK_TEX_MAX_DIM`) | 256 texels | 1024 texels |
+| Texture cap in Auto mode (`RX_VK_TEX_MAX_DIM`) | 256 texels | 1024 texels |
 | Renderer budget (`HOS_PS5_RENDER_MB`) | 1280 MiB | 3584 MiB |
 | Free memory kept for the game (`HOS_PS5_TEX_RESERVE_MB`) | 2048 MiB | 1600 MiB |
 | Memory floor (`HOS_PS5_MEM_FLOOR_MB`) | 256 MiB | default |
 | Unused textures kept for (`RX_VK_EVICT_MIN_UNUSED`) | 10 presents | 60 presents |
 | Default output (menu's Auto) | 1280x720 | 1920x1080 |
+
+In **Graphics → GPU and memory → Texture scale**, the default is **Original (100%)**. After a restart, filtered 2D ASTC materials can use 25% to 200% of their original width and height in 25-point steps. Above 100% the upload uses bilinear interpolation. Auto uses the console profile. Exact texel access, GPU render targets and memory limits take precedence.
 
 Both profiles also turn on the scratch arena, zone texture eviction, the Direct Memory pool and heap give-back. The
 exact list is `MODELS` in [ps5/builder/pipeline.py](ps5/builder/pipeline.py). A line you add to `longshot_env.txt`

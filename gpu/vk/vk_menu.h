@@ -113,8 +113,7 @@ struct Options {
     int robust = 0;       // bounds-checked buffer access: 0 Auto (on), 1 Off, 2 On (gpu/vk/vk_main.cpp; RX_VK_ROBUST)
     int descriptor_reuse = 1;  // (on by default since options_version 4) a draw keeps its descriptors through other slots' registrations (gpu/vk/vk_draw.cpp; RX_VK_DESC_REUSE)
     int sampler_cache = 0;     // sampler ids answer their parameters without the registrations' lock (gpu/vk/vk_draw.cpp; RX_VK_SAMPLER_CACHE)
-    int ps5_textures = 0;   // (longshot, PS5) Texture size: 0 Auto (by free memory: RX_VK_TEX_ROOMY_DIM, ps5_tex_tier.h),
-                            // 1 512 always, 2 1024 always (vk_texture.cpp ps5_row_low); for textures made from then on
+    int ps5_texture_scale = 100;   // percent of the original material texture, 0 for the console profile
     int ps5_memory = 0;     // (longshot, PS5) Memory margin: 0 Standard (the profile's), 1 Safe (more kept for the game),
                             // 2 Performance (more for textures and the renderer); applies at once (ps5_memory_delta)
     int shader_probe = 0;      // (longshot) the shader probe, for those working on the game: off by default; on, what watched
@@ -155,6 +154,7 @@ struct Options {
 extern Options opts;
 constexpr int kAutoPreset = 6;   // (the Quality preset Auto (this PC): menu_auto_for_gpu, auto_settings.h)
 
+int menu_ps5_texture_scale(); // active value, captured when settings are loaded
 void menu_init();             // (the options from the file, once)
 void menu_auto_for_gpu(const VkPhysicalDeviceProperties& props, ::auto_settings::Hardware hw);   // (the card chosen: Auto's profile)
 void menu_auto_tune(double gpu_ms, double draws, double fps);   // (the replay's 120-present windows: Auto (this PC) measured in play)

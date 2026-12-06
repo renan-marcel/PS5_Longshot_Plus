@@ -27,6 +27,9 @@ struct Stage {
     // program cache (vk_progcache.cpp), which every translated program passes. Not in vk_shader.cpp, whose bytes are part of
     // the translator's stamp: a change there translates every player's programs again
     mutable uint32_t phis = 0;
+#ifdef __PROSPERO__
+    mutable bool filtered_materials = false; // derived from the module, also on disk cache hits
+#endif
     // (longshot) where its SPIR-V is in longshot_programs.bin, and how many words (0: compressed or translated in this run, so
     // its module stays): once precompile_run has built its pipelines, its module can be let go on Linux and made again from the
     // file if play ever builds a new pipeline state variant for this program

@@ -3420,6 +3420,10 @@ VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, 
     const uint32_t version = texture_slot_version((int)(handle & 0xFFFFF));
     const uint64_t dgen = texture_destroy_generation();
     const uint64_t key = (uint64_t)(handle & 0xFFFFF) | (uint64_t)want << 20 | (uint64_t)use << 28 | (uint64_t)storage_as << 32;
+#ifdef __PROSPERO__
+    const bool material = use == ViewUse::FilteredMaterial;
+    if (material) use = ViewUse::Sample; // distinct handle-cache key; same Vulkan view usage
+#endif
     static const bool log_hits = env_on("RX_VK_LOG_HITS");
     static int64_t st_hit, st_new, st_ver, st_gen, st_n;
     const auto it = handle_hits().find(key);
@@ -3457,7 +3461,17 @@ VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, 
     uint32_t level = 0;
     const bool known = texture_of((int)(handle & 0xFFFFF), &t, &v, &has_view);
     if (known) {
-        tex = texture_get(&t, use == ViewUse::Sample || use == ViewUse::Storage);
+#ifdef __PROSPERO__
+        const bool same_format = !has_view || !v.set_format || v.format == t.d.format;
+        const bool full_chain = !has_view || !v.set_levels || (v.base_level == 0 && (!v.nlevels || v.nlevels == t.d.levels));
+        if (material && same_format && full_chain) {
+            bool deferred;
+            tex = texture_get_material(&t, deferred);
+            if (deferred) return VK_NULL_HANDLE;
+        }
+        if (!tex)
+#endif
+            tex = texture_get(&t, use == ViewUse::Sample || use == ViewUse::Storage);
         if (tex) view = texture_view(tex, &t, has_view ? &v : nullptr, want, use, &last_view_format, storage_as);
         if (tex) level = image_level(tex, has_view ? view_level(&v) : 0);
     }
@@ -4186,6 +4200,13 @@ void build_descriptors(const NvnState& s, const Program& p) {
             VkWriteDescriptorSet w = write(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, d.count);
             const size_t first = out.imgs.size();
             const VkImageViewType vt = view_type(d.type);
+            ViewUse use = ViewUse::Sample;
+#ifdef __PROSPERO__
+            const int scale = menu_ps5_texture_scale();
+            if (scale && scale != 100 && st.filtered_materials && st.vk_stage != VK_SHADER_STAGE_COMPUTE_BIT &&
+                !d.is_integer && !d.is_depth && (vt == VK_IMAGE_VIEW_TYPE_2D || vt == VK_IMAGE_VIEW_TYPE_2D_ARRAY))
+                use = ViewUse::FilteredMaterial;
+#endif
             // (Lichii bd0171f7) A handle table's array: the shader indexes it per pixel with an index it read itself (OoT's
             // clustered lights: a light index from the pixel's list), and element k is table entry k's texture (that light's
             // shadow map). The handles of all elements at once: the constant words and storage addresses the program reads
@@ -4218,7 +4239,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     view = prev_view, tex = prev_tex;
                 } else {
                     upload_defer_ok = st.vk_stage != VK_SHADER_STAGE_COMPUTE_BIT;   // (a draw's: its new ASTC textures may wait a frame)
-                    view = handle ? texture_view_of(handle, vt, ViewUse::Sample, VK_FORMAT_UNDEFINED, &tex) : VK_NULL_HANDLE;
+                    view = handle ? texture_view_of(handle, vt, use, VK_FORMAT_UNDEFINED, &tex) : VK_NULL_HANDLE;
                     upload_defer_ok = false;
                     // (Lichii bd0171f7) A depth-compare sample of a colour texture is undefined and differs between vendors: a
                     // handle read from memory (an unused or stale table entry) that names one binds nothing

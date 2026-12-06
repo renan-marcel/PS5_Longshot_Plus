@@ -36,6 +36,7 @@
 
 #include "vk_paths.h"
 #include "vk_menu.h"
+#include "ps5_texture_scale.h"
 #include "intel_compiles.h"
 #include "vk_menu_hit.h"
 #include "amiibo_catalogue.h"   // (the Amiibo tab: the figures, their pictures)
@@ -838,8 +839,12 @@ const char* hn_ultrawide(int v, int variant) {
     return r > game * 1.01 ? t[2] : r < game * 0.99 ? t[3] : t[1];
 }
 /// Anisotropic filtering: the game's own, or 2x to 16x (vk_draw.cpp aniso_override)
-// (longshot, PS5) the Texture size and Memory margin rows (vk_texture.cpp, vk_vma.cpp)
-const char* tx_ps5_textures(int v) { return v == 1 ? "512 (safest)" : v == 2 ? "1024 (sharpest)" : "Auto (by free memory)"; }
+// (longshot, PS5) the Texture scale and Memory margin rows (vk_texture.cpp, vk_vma.cpp)
+const char* tx_ps5_texture_scale(int percent) {
+    static constexpr const char* labels[] = {"Auto (console profile)", "25%", "50%", "75%", "Original (100%)",
+                                              "125%", "150%", "175%", "200%"};
+    return labels[ps5_texture_scale::setting(percent) / 25];
+}
 const char* tx_ps5_memory(int v) { return v == 1 ? "Safe" : v == 2 ? "Performance" : "Standard"; }
 const char* tx_anisotropy(int v) {
     static const char* t[] = {"Game's", "2x", "4x", "8x", "16x"};
@@ -1668,10 +1673,10 @@ Row rows[] = {
     // (the rows to change when something is wrong, or on a card short of memory: last)
     {TAB_GRAPHICS, "GPU and memory", nullptr, 0, 0, 0, nullptr, nullptr, nullptr, false, true, -1, true},
     // (longshot, PS5 only: row_shown) the console's one memory, between the game, the renderer and its textures
-    {TAB_GRAPHICS, "Texture size", &opts.ps5_textures, 0, 2, 1, tx_ps5_textures,
-     "How wide the game's largest textures are kept. Auto: 1024 while the console has memory to spare, 512 when it does not. "
-     "512: always, the safest in crowded places such as Castle Town. 1024: always, the sharpest; on a PS5 or PS5 Slim it may "
-     "close the game where memory runs short, so a PS5 or PS5 Slim stays at 512. For textures made from now on.", nullptr, false, true},
+    {TAB_GRAPHICS, "Texture scale", &opts.ps5_texture_scale, 0, 200, 25, tx_ps5_texture_scale,
+     "Scale filtered 2D ASTC materials at upload. Original keeps the source dimensions. Above 100% uses bilinear "
+     "upscaling. Auto uses the console profile. Exact-access textures and memory limits can override scaling. Applies after restart.",
+     nullptr, true, true},
     {TAB_GRAPHICS, "Memory margin", &opts.ps5_memory, 0, 2, 1, tx_ps5_memory,
      "How the console's memory is shared. Standard: as measured for this console. Safe: more kept for the game (400 MB), "
      "for a game that closes for want of memory; textures give way sooner. Performance: more for the textures and the "
@@ -2233,7 +2238,7 @@ bool row_shown(int i) {
 #ifdef __PROSPERO__
            true;
 #else
-           v != &opts.ps5_textures && v != &opts.ps5_memory;   // (the PS5's memory rows: the console's only)
+           v != &opts.ps5_texture_scale && v != &opts.ps5_memory;   // (the PS5's memory rows: the console's only)
 #endif
 }
 int tab_row_count(int t) {
@@ -2475,6 +2480,7 @@ void save() {
             mine |= key == "mesh_shaders";
             // (and the VRAM budget row's, removed: one rule by the card, texture_budget.h and mirror_budget.h)
             mine |= key == "vram_budget";
+            mine |= key == "texture_size";  // the old absolute limit is replaced by texture_scale
             mine |= key == "gpu_device_id";   // (the GPU device row's card: written below)
             mine |= key == "gpu_skip";        // (the Debug tab's skipped shaders: written below)
             mine |= key == "amiibo_figure_id";   // (the Amiibo tab's figure, by its ID: written below)
@@ -5689,6 +5695,9 @@ void startup_screen(const StartupView* view) {
 }
 
 static bool first_start = false;   // (menu_init: no options file yet. menu_first_start_for_gpu picks the preset for the card)
+static int active_texture_scale = 100;
+int menu_ps5_texture_scale() { return active_texture_scale; }
+
 void menu_init() {
     static bool done;
     if (done) return;
@@ -5747,6 +5756,7 @@ void menu_init() {
                         opts.hold_toggle = atoi(eq + 1) == 1 ? opts.hold_toggle | bit : opts.hold_toggle & ~bit;
                     }
 #ifdef __PROSPERO__   // (a file's Auto, the row's value before it had the console's generators: the network's, as it was)
+            if (!strcmp(line, "texture_scale")) opts.ps5_texture_scale = ps5_texture_scale::setting(opts.ps5_texture_scale);
             if (!strcmp(line, "frame_generation_by") && atoi(eq + 1) < fg_by::kLeast) opts.framegen_by = fg_by::kDefault;
             if (!strcmp(line, "frame_generation_by")) opts.framegen_by = fg_by::known(opts.framegen_by);   // (a 2: fg_by.h)
 #endif
@@ -5859,6 +5869,9 @@ void menu_init() {
         env_override(&opts.output_res, parse_output(e));
     }
     outputs_sync();   // (the Aspect ratio follows the size read)
+#ifdef __PROSPERO__
+    active_texture_scale = opts.ps5_texture_scale;
+#endif
     restart_init();   // (what this run started with: the rows that take a restart differ from it once changed)
     amiibo_restore();   // (longshot: the saved figure, by its ID; then the host told the switches and the figure)
     amiibo_tick();
