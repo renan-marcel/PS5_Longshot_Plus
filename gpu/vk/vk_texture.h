@@ -149,6 +149,13 @@ uint64_t texture_destroy_generation();
 /// still stands at generation `now` (texture_destroy_generation()): no generation between the two is that texture's going
 /// or one that makes every resolved view stale.
 bool texture_still_resolved(uint32_t id, uint64_t since, uint64_t now);
+/// (longshot) RX_VK_LIFETIME_WATCH=1: a texture view bound to a draw or dispatch (texture_view_of), with the recording that
+/// binds it; checked when the view is destroyed or its image goes back to the render target pool: a recording that bound it
+/// and that the GPU has not finished goes into logs/lifetime_watch.txt. Only said, nothing changes
+bool lifetime_watch_on();
+void lifetime_note_bind(VkImageView view, const Texture* tex, uint64_t value);
+/// (completed: the GPU's progress; forget: the view is destroyed, its handle may come back for another)
+void lifetime_check(VkImageView view, uint64_t dead_value, uint64_t completed, const char* what, bool forget);
 // (longshot, RX_VK_FRAME_TRACE: time no other column has; totals in ns, the trace takes their differences)
 int64_t texture_readback_wait_ns();   // (a read-back's submit and wait for the GPU: the write-backs before an eviction)
 int64_t texture_frame_ns();           // (texture_frame as a whole: each present's eviction, compaction and sweeps)

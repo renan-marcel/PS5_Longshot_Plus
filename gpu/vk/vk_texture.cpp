@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "vk_texture.h"
+#include "vk_paths.h"   // (log_path: RX_VK_LIFETIME_WATCH)
 #include "vk_menu.h"
 #include "vk_draw.h"
 #include "vk_programs.h"
@@ -462,7 +463,7 @@ bool pool_take(uint64_t key, VkImage& image, VmaAllocation& allocation, std::uno
 }
 void pool_destroy(Pooled& p) {
     for (auto& kv : p.views)
-        if (kv.second) vkDestroyImageView(dev.device, kv.second, nullptr);
+        if (kv.second) lifetime_check(kv.second, 0, ~0ull, "pooled view destroyed", true), vkDestroyImageView(dev.device, kv.second, nullptr);
     destroy_image(p.image, p.allocation);
     st_pool_destroyed++;
 }
@@ -1216,6 +1217,8 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
     flush_mapped_range(s.allocation, s.offset, staged);   // (encoded blocks read by the GPU decoder, not necessarily coherent)
     st_bytes += (int64_t)staged;
     VkCommandBuffer cmd = upload_cmd();
+    GprofSpan timed(cmd, tex.bc ? "ASTC decode, BC3 encode" : "ASTC decode");   // (RX_VK_PASS_TIMING: the GPU's time on it)
+    timed.bytes = staged;
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipe);
     const uint64_t align = std::max<uint64_t>(dev.props.limits.minStorageBufferOffsetAlignment, 4);
     if (tex.bc) {   // (decoded into the scratch a run of consecutive layers at a time, re-encoded, copied in)
@@ -1616,6 +1619,34 @@ void upload_frame_report() {
                           up_slowest[i].layers, up_slowest[i].nvn, names[up_slowest[i].route], up_slowest[i].bytes / 1048576.0,
                           up_slowest[i].ns / 1e6);
         logf("%s", line);
+    }
+    // (longshot) RX_VK_ASTC_STATS=1: the uploads of each second they ran in, by route, with the ASTC textures left for a later
+    // frame and the slowest frame's upload time: what an ASTC cache could save, at each zone change
+    static const bool window_on = env_on("RX_VK_ASTC_STATS");
+    if (window_on) {
+        static UpStat win[UP_COUNT];
+        static int64_t win_frames = 0, win_worst = 0, win_t0 = 0, win_deferred0 = 0;
+        const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!win_t0) win_t0 = now, win_deferred0 = st_deferred.load(std::memory_order_relaxed);
+        for (int r = 0; r < UP_COUNT; r++) win[r].n += up_frame[r].n, win[r].bytes += up_frame[r].bytes, win[r].ns += up_frame[r].ns;
+        win_frames++, win_worst = std::max(win_worst, ns);
+        if (now - win_t0 >= 1000) {
+            const int64_t deferred = st_deferred.load(std::memory_order_relaxed) - win_deferred0;
+            if (win[UP_ASTC].n || win[UP_GPU].n || win[UP_CPU].n || deferred) {
+                static const char* names[UP_COUNT] = {"ASTC on the GPU", "unswizzled on the GPU", "on the CPU"};
+                char line[600];
+                int k = snprintf(line, sizeof line, "vk: uploads, frame %llu, %.1f s, %lld frames:", (unsigned long long)texture_frame_no(),
+                                 (now - win_t0) / 1000.0, (long long)win_frames);
+                for (int r = 0; r < UP_COUNT; r++)
+                    k += snprintf(line + k, sizeof line - k, " %s %lld (%.1f MB, %.1f ms);", names[r], (long long)win[r].n,
+                                  win[r].bytes / 1048576.0, win[r].ns / 1e6);
+                snprintf(line + k, sizeof line - k, " ASTC left for a later frame %lld; the slowest frame's uploads %.1f ms",
+                         (long long)deferred, win_worst / 1e6);
+                logf("%s", line);
+            }
+            for (UpStat& u : win) u = {};
+            win_frames = 0, win_worst = 0, win_t0 = now, win_deferred0 = st_deferred.load(std::memory_order_relaxed);
+        }
     }
     for (UpStat& u : up_frame) u = {};
     up_slowest.clear();
@@ -2714,6 +2745,59 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
 uint64_t texture_destroy_generation() {
     return destroy_gen.load(std::memory_order_acquire);
 }
+bool lifetime_watch_on() {
+    static const bool on = env_on("RX_VK_LIFETIME_WATCH");
+    return on;
+}
+namespace {
+struct LwBound {
+    uint64_t value = 0;   // (the latest recording that bound the view)
+    uint32_t tex_id = 0;
+    int format = 0;
+    uint32_t width = 0, height = 0;
+};
+std::mutex lw_mu;
+std::unordered_map<VkImageView, LwBound> lw_bound;
+uint64_t lw_checked = 0, lw_late = 0;
+} // namespace
+void lifetime_note_bind(VkImageView view, const Texture* tex, uint64_t value) {
+    if (!view || !value || !lifetime_watch_on()) return;
+    std::lock_guard lk(lw_mu);
+    LwBound& b = lw_bound[view];
+    if (value >= b.value) {
+        b.value = value;
+        if (tex) b.tex_id = tex->id, b.format = (int)tex->format, b.width = tex->width, b.height = tex->height;
+    }
+}
+void lifetime_check(VkImageView view, uint64_t dead_value, uint64_t completed, const char* what, bool forget) {
+    if (!view || !lifetime_watch_on()) return;
+    LwBound b;
+    uint64_t checked, late;
+    {
+        std::lock_guard lk(lw_mu);
+        const auto it = lw_bound.find(view);
+        if (it == lw_bound.end()) return;
+        b = it->second;
+        if (forget) lw_bound.erase(it);
+        checked = ++lw_checked;
+        late = b.value > completed ? ++lw_late : lw_late;
+    }
+    char line[320];
+    if (b.value > completed && late <= 4000) {
+        snprintf(line, sizeof line,
+                 "frame %llu %s: view %p of texture #%u (format %d, %ux%u) bound by recording %llu, the GPU done with %llu "
+                 "(the texture's end was set at %llu)",
+                 (unsigned long long)frame_no, what, (void*)view, b.tex_id, b.format, b.width, b.height,
+                 (unsigned long long)b.value, (unsigned long long)completed, (unsigned long long)dead_value);
+        logf("vk: lifetime watch: %s", line);
+        if (FILE* f = fopen(log_path("lifetime_watch.txt").c_str(), "a")) fprintf(f, "%s\n", line), fclose(f);
+    } else if (checked % 5000 == 0) {
+        snprintf(line, sizeof line, "frame %llu: %llu views checked, %llu of them still in a recording the GPU had not finished",
+                 (unsigned long long)frame_no, (unsigned long long)checked, (unsigned long long)late);
+        if (FILE* f = fopen(log_path("lifetime_watch.txt").c_str(), "a")) fprintf(f, "%s\n", line), fclose(f);
+    }
+}
+
 bool texture_still_resolved(uint32_t id, uint64_t since, uint64_t now) {
     if (!id || now - since >= kGoneLog / 2) return false;
     for (uint64_t g = since + 1; g <= now; g++) {
@@ -4600,11 +4684,12 @@ void texture_frame(uint64_t completed) {
             continue;
         }
         if (it->pool_key) {   // (a render target's image: kept for the next of its shape, above)
+            for (const auto& kv : it->view_map) lifetime_check(kv.second, it->value, completed, "image to the target pool", false);
             pool_put(*it);
             it = dead.erase(it);
             continue;
         }
-        for (VkImageView v : it->views) vkDestroyImageView(dev.device, v, nullptr);
+        for (VkImageView v : it->views) lifetime_check(v, it->value, completed, "view destroyed", true), vkDestroyImageView(dev.device, v, nullptr);
         destroy_image(it->image, it->allocation);
         if (it->buffer) destroy_buffer(it->buffer, it->buffer_alloc);
         for (VkDeviceMemory m : it->memory) vkFreeMemory(dev.device, m, nullptr);

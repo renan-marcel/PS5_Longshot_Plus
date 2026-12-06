@@ -3446,6 +3446,7 @@ VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, 
         }
         if (tex_out) *tex_out = it->second.tex;
         if (level_out) *level_out = it->second.level;
+        if (lifetime_watch_on()) lifetime_note_bind(it->second.view, it->second.tex, rec_value);   // (vk_texture.cpp)
         return it->second.view;
     }
     ParLock lk;
@@ -3475,6 +3476,7 @@ VkImageView texture_view_of(uint32_t handle, VkImageViewType want, ViewUse use, 
         }
     }
     handle_hits()[key] = {view, tex, dgen, level, version, texture_epoch(), use == ViewUse::Sample || use == ViewUse::Storage, tex ? tex->id : 0u};
+    if (view && lifetime_watch_on()) lifetime_note_bind(view, tex, rec_value);   // (vk_texture.cpp)
     if (tex_out) *tex_out = tex;
     if (level_out) *level_out = level;
     return view;
@@ -4243,14 +4245,29 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 if (dump_on()) dump_input('t', (uint32_t)(out.imgs.size() - 0), handle, view ? tex : nullptr);
                 if (view && tex && trace_tex_wanted(tex)) trace_tex_hit = tex;
                 if (log_img_wanted(p.key)) {
-                    static std::atomic<int> told{0};
-                    if (told++ < 40)
-                        logf("vk: img prog %016llx texture %u: handle %#x, shader integer %d type %d depth %d, view format "
-                             "%d, texture #%d format %d %ux%ux%u x%u levels %u sparse %d view %p", (unsigned long long)p.key, k,
-                             handle, (int)d.is_integer, (int)d.type, (int)d.is_depth, (int)last_view_format,
-                             tex ? (int)tex->id : -1, tex ? (int)tex->format : -1, tex ? tex->width : 0, tex ? tex->height : 0,
-                             tex ? tex->depth : 0, tex ? tex->layers : 0, tex ? tex->levels : 0, tex ? (int)tex->sparse : 0,
-                             (void*)view);
+                    // (each binding's texture as it changes, not only the first draws': the one bound when the GPU stopped is the
+                    // question. In logs/log_img.txt too: on the console the log reaches only klog)
+                    static std::mutex told_mu;
+                    static std::set<std::tuple<uint64_t, uint32_t, uint32_t, uint32_t, uint64_t>> seen;
+                    static int lines = 0;
+                    const uint32_t slot = (uint32_t)(&d - info.texture_descriptors.data()) * 1000 + k;
+                    std::lock_guard lk(told_mu);
+                    // (each binding's texture the first time it is bound there: a draw alternating between a few is said once each)
+                    if (lines < 4000 && seen.insert({p.key, (uint32_t)st.vk_stage, slot, handle, (uint64_t)(uintptr_t)view}).second) {
+                        lines++;
+                        char line[400];
+                        snprintf(line, sizeof line,
+                                 "vk: img prog %016llx frame %llu stage %#x descriptor %u element %u: handle %#x, shader integer %d "
+                                 "type %d depth %d, view format %d, texture #%d format %d %ux%ux%u x%u levels %u sparse %d gpu %#llx view %p",
+                                 (unsigned long long)p.key, (unsigned long long)texture_frame_no(), (unsigned)st.vk_stage,
+                                 (uint32_t)(&d - info.texture_descriptors.data()), k, handle, (int)d.is_integer, (int)d.type,
+                                 (int)d.is_depth, (int)last_view_format, tex ? (int)tex->id : -1, tex ? (int)tex->format : -1,
+                                 tex ? tex->width : 0, tex ? tex->height : 0, tex ? tex->depth : 0, tex ? tex->layers : 0,
+                                 tex ? tex->levels : 0, tex ? (int)tex->sparse : 0, tex ? (unsigned long long)tex->gpu : 0ull,
+                                 (void*)view);
+                        logf("%s", line);
+                        if (FILE* lf = fopen(log_path("log_img.txt").c_str(), "a")) fprintf(lf, "%s\n", line), fclose(lf);
+                    }
                 }
                 if (dump_on() && view && tex && dump_sampled_wanted(p.key)) {
                     static std::unordered_set<uint32_t> done;

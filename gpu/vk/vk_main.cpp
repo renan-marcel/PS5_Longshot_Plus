@@ -129,6 +129,25 @@ int64_t steady_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 std::atomic<int64_t> last_log_ms{0};   // (when logf last wrote: the preparation's status line comes after a silence)
+/// (longshot) RX_VK_LOG_FILE=1: each line also in logs/longshot_vk_log.txt, up to 64 MB. On the PS5 the log reaches only the
+/// kernel's, which nothing on the PC may be reading
+void log_line_to_file(const char* line) {
+    // (read at each line, and the file opened again until it opens: the first lines come before the switches file is read,
+    // and before the game's folder is known)
+    if (env_on("RX_VK_LOG_FILE")) {
+        static std::mutex file_mu;
+        static FILE* file = nullptr;
+        static uint32_t tries = 0;
+        static uint64_t written = 0;
+        std::lock_guard lk(file_mu);
+        if (!file && tries < 1000) tries++, file = fopen(log_path("longshot_vk_log.txt").c_str(), "w");
+        if (file && written < (64ull << 20)) {
+            const int k = fprintf(file, "%lld %s\n", (long long)steady_ms(), line);
+            written += k > 0 ? (uint64_t)k : 0;
+            fflush(file);
+        }
+    }
+}
 static void vlogf(LogLevel level, const char* fmt, std::va_list a) {
     static const char* const tags[] = {"[error] ", "[warn] ", "", "[debug] ", "[trace] "};
     char b[1024];
@@ -136,6 +155,7 @@ static void vlogf(LogLevel level, const char* fmt, std::va_list a) {
     std::vsnprintf(b + n, sizeof b - n, fmt, a);
     last_log_ms.store(steady_ms(), std::memory_order_relaxed);
     if (host) host->log(b);
+    log_line_to_file(b);
 }
 void logf(const char* fmt, ...) {
     std::va_list a;

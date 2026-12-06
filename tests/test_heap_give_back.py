@@ -170,6 +170,7 @@ static uint64_t pay_lo[32], pay_hi[32];
 static int npay;
 #define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s (line %d)\n", what, __LINE__); fails++; } } while (0)
 int hos_ps5_unit_backed(uintptr_t host) { const uint64_t g = host - (uintptr_t)mem; return g < MEM_SIZE && backed[g / UNIT]; }
+_Thread_local const char *hos_ps5_decommit_why;   /* (host/ps5/win32_ps5.c: the caller's name for HOS_PS5_DECOMMIT_WATCH) */
 int hos_ps5_decommit(void *addr, size_t size) {
     const uint64_t lo = (uint64_t)((unsigned char *)addr - mem), hi = lo + size;
     decommits++;

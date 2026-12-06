@@ -98,8 +98,11 @@ struct Texture {
     std::unordered_map<uint64_t, VkImageView> views;
     struct BlockAttachment { VkImage image; VmaAllocation allocation; int format; uint32_t level; };
     std::vector<BlockAttachment> block_attachments;
+    uint32_t id = 0;
 };
+static void lifetime_check(VkImageView, uint64_t, uint64_t, const char*, bool) {}   // (RX_VK_LIFETIME_WATCH)
 static uint64_t rec_value = 0, destroy_gen = 1, total_bytes = 1 << 20;
+static void gone_note(uint32_t) { destroy_gen++; }   // (RX_VK_EXACT_STALE: a texture's going is a new destroy generation)
 static void logf(const char*, ...) {}
 static void full_barrier(VkCommandBuffer, const char* = nullptr) {}
 static void destroy_buffer(VkBuffer, VmaAllocation) {}

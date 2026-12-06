@@ -595,10 +595,16 @@ int rx_guest_imported(uint64_t lo, uint64_t hi) {
 /* (host/oot_heap_give_back.c) [lo, hi) less what a GPU import holds, each run left to free_run with the back end's pool locks held
    (vk_memory.cpp memory_guest_discard); the bytes an import holds. -1, and free_run never called, without a back end that can
    say: what it does to the pages would then not be shown to be the CPU's alone */
+static _Thread_local int in_guest_discard;
+/* (longshot, host/ps5/win32_ps5.c's HOS_PS5_DECOMMIT_WATCH) this thread is inside rx_guest_discard, the back end's pool locks
+   held: what it gives back was checked there already, and asking again would wait on those locks forever */
+int rx_guest_discard_active(void) { return in_guest_discard; }
 int64_t rx_guest_discard(uint64_t lo, uint64_t hi, void (*free_run)(void *ctx, uint64_t run_lo, uint64_t run_hi), void *ctx) {
     if (!vk || !vk->guest_discard) return -1;
     const int away = hos_vcore_away();   /* (the pool lock, as rx_guest_imported's) */
+    in_guest_discard++;
     const uint64_t kept = vk->guest_discard(lo, hi, free_run, ctx);
+    in_guest_discard--;
     if (away) hos_vcore_back();
     return (int64_t)kept;
 }

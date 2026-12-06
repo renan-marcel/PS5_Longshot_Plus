@@ -77,6 +77,7 @@ std::string got;
 struct Host { void (*log)(const char*); };
 const Host the_host{[](const char* line) { got = line; }};
 const Host* host = &the_host;
+void log_line_to_file(const char*) {}
 %(vlogf)s
 %(logf)s
 %(logf_at)s

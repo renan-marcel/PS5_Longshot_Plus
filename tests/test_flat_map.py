@@ -56,6 +56,10 @@ void note(const char* what, uint64_t a, uint64_t b = 0) {
 uint32_t texture_slot_version(int id) { return versions[id & 4095]; }
 uint64_t texture_destroy_generation() { return destroy_gen; }
 uint32_t texture_epoch() { return epoch; }
+bool texture_still_resolved(uint32_t, uint64_t, uint64_t) { return false; }   // (RX_VK_EXACT_STALE: off here)
+thread_local uint64_t rec_value = 0;
+bool lifetime_watch_on() { return false; }   // (RX_VK_LIFETIME_WATCH: vk_texture.cpp)
+void lifetime_note_bind(VkImageView, const Texture*, uint64_t) {}
 bool env_on(const char*) { return false; }
 void logf(const char*, ...) {}
 struct ParLock {};
