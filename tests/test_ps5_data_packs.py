@@ -261,7 +261,7 @@ class Console(unittest.TestCase):
     def test_the_title_folder_index_is_opened_first(self):
         text = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
         block = text[text.index("#ifdef __PROSPERO__\n                /* (PS5) the title folder"):]
-        block = block[:block.index("#elif")]
+        block = block[:block.index("#else")]
         self.assertIn('SEP_S "Data.idx"', block)
         self.assertLess(block.index("pak_romfs_open(beside_index, beside_data)"), block.index("hos_romfs_dir = beside_data"))
         self.assertIn('hos_romfs_dir = "/pak/romfs"', block)
@@ -288,8 +288,9 @@ class Console(unittest.TestCase):
 
     def test_every_romfs_reader_is_known(self):
         # (a new reader of the romfs root must be added to docs/ps5-data-packs.md section 5.3 and read through the packs)
-        known = {"host/hos_main.c", "host/nn_fs.c", "host/prompts.c", "host/rx_backend.c",   # (hos_romfs_dir)
-                 "gpu/vk/vk_imgui.cpp"}                                                   # (the host's romfs_dir: the font)
+        # (hos_romfs_dir: set by hos_main.c, read by nn_fs.c and host/romfs.c, whose PS5 branch reads through the packs;
+        # the renderer, the prompts and the menu's font read the romfs through host/romfs.c: MkwVkHost.romfs_read)
+        known = {"host/hos_main.c", "host/nn_fs.c", "host/romfs.c", "host/romfs.h"}
         found = set()
         for folder in ("host", "gpu"):
             for path in (ROOT / folder).rglob("*.[ch]*"):

@@ -9,9 +9,10 @@ make_kit.py or build_kit.sh) and the PS5_Vulkan submodule's sources. What goes i
     PS5LongshotPlusBuilder/
       PS5LongshotPlusBuilder.exe | ps5-longshot-plus-builder    the start (Windows: launcher.c; Linux: a shell script, the AppImage's AppRun)
       app/                      the window and the build (app.py, pipeline.py)
-      python/                   CPython (python-build-standalone) with PyQt6 and what the lifter imports
+      python/                   CPython (python-build-standalone) with PyQt6
       tools/                    clang, ld.lld and llvm-nm (llvm-mingw's LLVM, whose clang has the PS5's target), ps5-native-tool
-      kit/                      the title's ready-built part, with the lifter's helper library for this system
+                                and longshot-builder (upstream's builder: it reads the game file and translates it)
+      kit/                      the title's ready-built part
 
 Windows is a portable folder in a zip: unpack it anywhere and start the .exe; there is no installer. Linux is one
 AppImage. Every download is checked against the SHA-256 named here.
@@ -42,8 +43,12 @@ DOWNLOADS = {   # name: (url, sha256)
     "zlib": ("https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz", "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584"),
     "appimagetool": ("https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage", "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"),
 }
-# (what the lifter imports, requirements.txt's pins, and the window)
-PACKAGES = ["lz4==4.4.5", "numpy==2.5.4", "capstone==5.0.9", "unicorn==2.1.4", "zstandard==0.25.0", "PyQt6==6.12.1", "pillow==13.0.0"]
+# (the window, and the builder's own data and amiibo steps: ps5/builder/nup.py and game_data.py read the .nup's zstd,
+# amiibo.py makes the figures' pictures. The translation is longshot-builder's, which needs no Python)
+PACKAGES = ["PyQt6==6.12.1", "zstandard==0.25.0", "pillow==13.0.0"]
+# (longshot-builder for Windows is cross-built for llvm-mingw's own target: rustup target add x86_64-pc-windows-gnullvm)
+WINDOWS_RUST_TARGET = "x86_64-pc-windows-gnullvm"
+RUST_VERSION = "1.99"   # (Cargo.toml's rust-version)
 LLVM_KEEP = {
     "linux-x64": ["bin/clang-23", "bin/clang", "bin/lld", "bin/ld.lld", "bin/llvm-nm", "lib/libclang-cpp.so.23.1",
                   "lib/libLLVM.so.23.1", "lib/clang/23/include", "LICENSE.TXT"],
@@ -61,10 +66,10 @@ Builds the PlayStation 5 title folder of PS5 Longshot Plus from your own copy of
 
 1. Start %(start)s.
 2. Choose your game file (.nup), the folder to build into and your console (PS5 / PS5 Slim, or PS5 Pro), then Build.
-   The build takes 40 to 70 minutes and 6 GB of disk. On a computer with little memory free, set Memory to use
+   The build takes 40 to 70 minutes and 12 GB of disk. On a computer with little memory free, set Memory to use
    (2 GB at the least): the build keeps within it, more slowly.
 3. Copy the folder it makes (PPSA99198) to /data/homebrew on the console, or send it from the window over FTP.
-   Your game file goes to /data/longshotplus/roms on the console.
+   Your game file goes to the console as /data/longshot/oot.nup.
 
 Download amiibo (optional) fetches the amiibo catalogue and the figures' pictures onto this PC, into the folder it makes.
 Do not share them.
@@ -127,12 +132,21 @@ def version():
     return subprocess.run(["git", "-C", ROOT, "describe", "--tags", "--always"], capture_output=True, text=True).stdout.strip() or "dev"
 
 
+def cargo_env(target=None):
+    """The environment cargo is run with. With rustup there, the Rust the workspace asks for is installed (with the
+    target's standard library, for the cross-build) and chosen; without it, the cargo found is used as it is"""
+    env = dict(os.environ)
+    if shutil.which("rustup"):
+        run(["rustup", "toolchain", "install", RUST_VERSION, "--profile", "minimal"] + (["--target", target] if target else []))
+        env["RUSTUP_TOOLCHAIN"] = RUST_VERSION
+    return env
+
+
 def native_parts(system, vulkan, cache, top, kit):
-    """ps5-native-tool (PS5_Vulkan tooling/native: the ELF made the console's executable, and signed) and the lifter's two
-    helper libraries, for the system, their runtime linked in: a64emit (third_party/a64-kit/lift/a64emit.cpp), and zbic
-    (third_party/zbic), which unpacks the game's main program where the dump has it ZBIC-compressed (nx2/zbic.py). Both
-    are built on first use where there is a compiler; a player has none, so they come ready (v0.1.0 came without zbic:
-    reading a real .nup stopped there)"""
+    """ps5-native-tool (PS5_Vulkan tooling/native: the ELF made the console's executable, and signed), its runtime linked
+    in, and longshot-builder (upstream's builder, Rust: it reads the game file, ZBIC-compressed program and all, and
+    translates it), each for the system, built here by cargo: Linux for this PC, Windows cross-built for
+    WINDOWS_RUST_TARGET with llvm-mingw's linker (not run on a Windows PC yet)"""
     native = os.path.join(vulkan, "tooling", "native")
     if not os.path.exists(os.path.join(native, NATIVE_SOURCES[0])):
         sys.exit("package: no PS5_Vulkan sources at %s (git submodule update --init ps5/deps/PS5_Vulkan, or PS5_VULKAN)" % vulkan)
@@ -140,29 +154,14 @@ def native_parts(system, vulkan, cache, top, kit):
     build = os.path.join(cache, "build-" + system)
     shutil.rmtree(build, ignore_errors=True)
     os.makedirs(build)
-    lift = os.path.join(ROOT, "third_party", "a64-kit", "lift")
-    kit_lift = os.path.join(kit, "src", "third_party", "a64-kit", "lift")
-    emit_src = [os.path.join(lift, "a64emit.cpp"), os.path.join(lift, "suyu", "arm64_to_c.h")]
-    # (build_emit.py's stamp: with it the lifter takes the library as built and asks for no compiler)
-    key = hashlib.sha1(b"".join(open(f, "rb").read() for f in emit_src)).hexdigest()
     if system == "windows-x64":
         mingw = unpack(fetch("llvm-linux", cache), os.path.join(cache, "llvm-linux"))
         cc, cxx = (os.path.join(mingw, "bin", "x86_64-w64-mingw32-" + n) for n in ("clang", "clang++"))
-        tool, lib, extra = os.path.join(top, "tools", "bin", "ps5-native-tool.exe"), os.path.join(kit_lift, "a64emit.dll"), ["-static"]
-        emit_flags = ["-shared", "-static", "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS"]
-        zbic_lib, zbic_flags = "zbic.dll", ["-shared", "-static"]
-    elif system.startswith("macos-"):
-        arch = "arm64" if system == "macos-arm64" else "x86_64"
-        cc, cxx = "clang", "clang++"
-        tool, lib = os.path.join(top, "tools", "bin", "ps5-native-tool"), os.path.join(kit_lift, "liba64emit.so")
-        extra = ["-arch", arch, "-mmacosx-version-min=12.0"]
-        emit_flags = ["-arch", arch, "-mmacosx-version-min=12.0", "-dynamiclib", "-fPIC"]
-        zbic_lib, zbic_flags = "zbic.so", ["-arch", arch, "-mmacosx-version-min=12.0", "-dynamiclib", "-fPIC"]
+        tool, extra = os.path.join(top, "tools", "bin", "ps5-native-tool.exe"), ["-static"]
     else:
         cc, cxx = "gcc", "g++"
-        tool, lib, extra = os.path.join(top, "tools", "bin", "ps5-native-tool"), os.path.join(kit_lift, "liba64emit.so"), ["-static"]
-        emit_flags = ["-shared", "-fPIC", "-static-libstdc++", "-static-libgcc"]
-        zbic_lib, zbic_flags = "zbic.so", ["-shared", "-fPIC"]
+        tool = os.path.join(top, "tools", "bin", "ps5-native-tool")
+        extra = [] if system.startswith("macos-") else ["-static"]
     objs = []
     for f in ZLIB_SOURCES:
         o = os.path.join(build, f[:-2] + ".o")
@@ -170,28 +169,30 @@ def native_parts(system, vulkan, cache, top, kit):
         objs.append(o)
     os.makedirs(os.path.dirname(tool), exist_ok=True)
     run([cxx, "-std=c++20", "-O2", "-w", "-I", zlib] + [os.path.join(native, f) for f in NATIVE_SOURCES] + objs + extra + ["-o", tool])
-    run([cxx, "-std=c++20", "-O2", "-w", emit_src[0]] + emit_flags + ["-o", lib])
-    open(lib + ".sha1", "w").write(key)
-    # (nx2/zbic.py takes the library beside the sources as it is: SRC there is <kit>/src/third_party/zbic)
-    zbic_src = os.path.join(ROOT, "third_party", "zbic")
-    zbic_dir = os.path.join(kit, "src", "third_party", "zbic")
-    os.makedirs(zbic_dir, exist_ok=True)
-    # (compiled by the pinned LLVM on both systems, as Longshot's own builds compile it: the Linux runner's GCC 11 made a
-    # library that read no ZBIC frame (zbic_check.c). On Linux llvm-mingw's clang is told the PC's own target; its C library
-    # is the build PC's)
-    zbic_cc = [cc] if (system == "windows-x64" or system.startswith("macos-")) else \
-        [os.path.join(unpack(fetch("llvm-linux", cache), os.path.join(cache, "llvm-linux")), "bin", "clang"), "--target=x86_64-linux-gnu"]
-    run(zbic_cc + ["-O2", "-w", "-DZSTD_ZBIC_SUPPORT=1", "-I", zbic_src, os.path.join(zbic_src, "zstd.c"),
-                   os.path.join(zbic_src, "zbic_api.c"), os.path.join(HERE, "zbic_check.c")] +
-        zbic_flags + ["-o", os.path.join(zbic_dir, zbic_lib)])
-    for f in ("LICENSE", "PROVENANCE.md"):
-        shutil.copy2(os.path.join(zbic_src, f), os.path.join(zbic_dir, f))
+    # (the kit's own copy is the build PC's: each package has its system's in tools/bin, where pipeline.py looks first)
+    kits = os.path.join(kit, "tools", "bin", "longshot-builder")
     if system == "windows-x64":
-        run([cc, "-O2", "-municode", "-mwindows", "-static", os.path.join(HERE, "launcher.c"), "-o", os.path.join(top, "PS5LongshotPlusBuilder-Windows-x64.exe")])
-        with open(os.path.join(top, "PS5LongshotPlusBuilder-cli.cmd"), "w", newline="\r\n") as f:
-            f.write("@echo off\nrem PS5 Longshot Plus Builder without the window: \"PS5LongshotPlusBuilder-cli.cmd --game <file> --out <folder> "
-                    "--model base|pro\", or --check. Its output goes to this console, or where it is redirected\n"
-                    "\"%~dp0python\\python.exe\" -I -u \"%~dp0app\\pipeline.py\" %*\n")
+        env = cargo_env(WINDOWS_RUST_TARGET)
+        env["CARGO_TARGET_%s_LINKER" % WINDOWS_RUST_TARGET.upper().replace("-", "_")] = cc
+        run(["cargo", "build", "--release", "-p", "longshot-builder", "--target", WINDOWS_RUST_TARGET], cwd=ROOT, env=env)
+        shutil.copy2(os.path.join(ROOT, "target", WINDOWS_RUST_TARGET, "release", "longshot-builder.exe"),
+                     os.path.join(top, "tools", "bin", "longshot-builder.exe"))
+    else:
+        # (built here, not taken from the kit: the kit's was linked on the PC that made the kit, whose C library may be
+        # newer than a player's; the packaging PC is the older system on purpose)
+        run(["cargo", "build", "--release", "-p", "longshot-builder"], cwd=ROOT, env=cargo_env())
+        shutil.copy2(os.path.join(ROOT, "target", "release", "longshot-builder"), os.path.join(top, "tools", "bin", "longshot-builder"))
+    if os.path.exists(kits):
+        os.remove(kits)
+    if system == "windows-x64":
+        run([cc, "-O2", "-municode", "-mwindows", "-static", os.path.join(HERE, "launcher.c"), "-o", os.path.join(top, "LongshotPS5Builder.exe")])
+        # (the build without the window, for a terminal: a batch file runs in the console it is started from and keeps its
+        # redirects. LongshotPS5Builder.exe --cli does not: a windowed program is given no redirected output, and
+        # "--cli ... > log.txt" kept nothing, measured on Windows 11)
+        with open(os.path.join(top, "LongshotPS5Builder-cli.cmd"), "w", newline="\r\n") as f:
+            f.write('@echo off\nrem Longshot PS5 Builder without the window: "LongshotPS5Builder-cli.cmd --game <file> --out <folder> '
+                    '--model base|pro", or --check. Its output goes to this console, or where it is redirected\n'
+                    '"%~dp0python\\python.exe" -I -u "%~dp0app\\pipeline.py" %*\n')
 
 
 def stage(system, a):
@@ -263,7 +264,7 @@ def stage(system, a):
 
     # ---- the window, the build, the kit, the system's own programs ----
     os.makedirs(os.path.join(top, "app"))
-    for f in ("app.py", "pipeline.py", "shader_lists.py", "game_data.py", "amiibo.py", "data_packs.py", "asset_deps.py", "known_gpu_hangs.txt"):
+    for f in ("app.py", "pipeline.py", "shader_lists.py", "game_data.py", "nup.py", "amiibo.py", "data_packs.py", "asset_deps.py", "known_gpu_hangs.txt"):
         shutil.copy2(os.path.join(HERE, f), os.path.join(top, "app", f))
     shutil.copy2(os.path.join(ROOT, "ps5", "sce_sys", "icon0.png"), os.path.join(top, "app", "longshot.png"))
     shutil.copytree(a.kit, os.path.join(top, "kit"))

@@ -1,34 +1,57 @@
-"""The C or C++ compiler a check builds its fixture with, as a command (a list of words), so a compiler given with its
-own arguments or a path with spaces in it works: tests/test_oot_first_night.py.
-
-    parse_compiler("ccache gcc")                -> ["ccache", "gcc"]
-    parse_compiler(r"C:\\LLVM\\bin\\clang.exe") -> [r"C:\\LLVM\\bin\\clang.exe"]   (a path that exists is one word)
-    compiler_command("CC", "gcc", "clang")      -> $CC's words, else the first of the names on PATH
-"""
+"""Compiler command parsing shared by the suite and its C fixtures."""
 import os
 import shlex
 import shutil
+import sys
 
 
-def parse_compiler(text):
-    """A compiler as the words to start it with: a file that exists as it is (its spaces kept), else split as a shell
-    would (posix=False on Windows, where backslashes are a path's)"""
-    text = text.strip()
-    if not text:
-        raise SystemExit("no compiler given")
-    if os.path.isfile(text):
-        return [text]
-    words = shlex.split(text, posix=os.name != "nt")
-    return [w[1:-1] if len(w) > 1 and w[0] == w[-1] == '"' else w for w in words]
+def windows_arguments(line):
+    """Split compiler arguments using Windows backslash and double-quote rules."""
+    out, cur, quoted, have, i = [], [], False, False, 0
+    while i < len(line):
+        if line[i] == "\\":
+            start = i
+            while i < len(line) and line[i] == "\\":
+                i += 1
+            n = i - start
+            if i < len(line) and line[i] == '"':
+                cur.append("\\" * (n // 2))
+                if n % 2:
+                    cur.append('"')
+                    i += 1
+            else:
+                cur.append("\\" * n)
+            have = True
+        elif line[i] == '"':
+            if quoted and i + 1 < len(line) and line[i + 1] == '"':
+                cur.append('"')
+                i += 2
+            else:
+                quoted, i = not quoted, i + 1
+            have = True
+        elif line[i] in " \t" and not quoted:
+            if have:
+                out.append("".join(cur))
+            cur, have, i = [], False, i + 1
+        else:
+            cur.append(line[i])
+            have, i = True, i + 1
+    if have:
+        out.append("".join(cur))
+    return out
 
 
-def compiler_command(env, *names):
-    """The environment variable env's compiler when it is set, else the first of names found on PATH"""
-    given = os.environ.get(env, "").strip()
-    if given:
-        return parse_compiler(given)
-    for name in names:
-        found = shutil.which(name)
-        if found:
-            return [found]
-    raise SystemExit("no compiler: set %s, or put one of %s on PATH" % (env, ", ".join(names)))
+def parse_compiler(configured):
+    """Accept a bare executable path or a compiler command with flags."""
+    if configured:
+        if os.path.isfile(configured) or shutil.which(configured):
+            return [configured]
+        return windows_arguments(configured) if sys.platform == "win32" else shlex.split(configured)
+    return []
+
+
+def compiler_command(variable, *fallbacks):
+    configured = os.environ.get(variable)
+    if configured:
+        return parse_compiler(configured)
+    return [next((path for name in fallbacks if (path := shutil.which(name))), None)]

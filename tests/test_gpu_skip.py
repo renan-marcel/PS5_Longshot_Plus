@@ -24,6 +24,7 @@
     python -I -B tests/test_gpu_skip.py [--cxx g++]
 """
 import argparse
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -251,16 +252,28 @@ def sources():
          "the probe does not stop first when the Shader probe row is off")
     header = (ROOT / "gpu/vk/vk_menu.h").read_text(encoding="utf-8")
     need("int shader_probe = 0;" in header, "the Shader probe row is not off by default")
-    need('{TAB_DEBUG, "Shader probe", &opts.shader_probe, 0, 1, 1, tx_onoff,' in menu, "the Debug tab has no Shader probe row")
-    # the menu
-    need('{TAB_DEBUG, "Skipped shaders", nullptr, 0, 0, 0, nullptr,' in menu, "the Debug tab has no Skipped shaders row")
+    # the menu: the Debug tab's three rows, a module (gpu/vk/menu/gpu_freeze.cpp) after Save pipeline list
+    module = (ROOT / "gpu/vk/menu/gpu_freeze.cpp").read_text(encoding="utf-8")
+    need('menu::tab("debug")' in module, "gpu_freeze.cpp does not put its rows on the Debug tab")
+
+    def row(key):
+        at = module.index('.key = "%s"' % key)
+        end = module.find(".key = ", at + 1)
+        return module[at:end if end > 0 else len(module)]
+
+    need(re.search(r'\.label = "Shader probe",.*?\.kind = menu::Kind::Toggle,\s*\.value = &opts\.shader_probe,',
+                   row("shader_probe"), re.S), "the Debug tab has no Shader probe row")
+    skipped = row("skipped_shaders")
+    need('.label = "Skipped shaders"' in skipped and ".kind = menu::Kind::Action" in skipped and
+         "menu_skipped_text()" in skipped and ".on_activate = MENU_HOOK(menu_skipped_restore)" in skipped,
+         "the Debug tab has no Skipped shaders row")
     # (GPU freeze shader: an On/Off flag, off by default; on, the last freeze's shader left out when turned on and each start)
     need("int gpu_freeze_skip = 1;" in header, "the GPU freeze shader row is not on by default")
     # (a file from before options_version 8 wrote its 0, the off default then, whether chosen or not: on for it too)
     need("if (version < 8) opts.gpu_freeze_skip = 1;" in block(menu, "void menu_init()") and
          'fprintf(f, "options_version=8\\n");' in menu, "an options file from before keeps the GPU freeze shader row off")
-    need('{TAB_DEBUG, "GPU freeze shader", &opts.gpu_freeze_skip, 0, 1, 1, tx_onoff,' in menu,
-         "the Debug tab's GPU freeze shader row is not an On/Off flag")
+    need(re.search(r'\.label = "GPU freeze shader",.*?\.kind = menu::Kind::Toggle,\s*\.value = &opts\.gpu_freeze_skip,',
+                   row("gpu_freeze_shader"), re.S), "the Debug tab's GPU freeze shader row is not an On/Off flag")
     # (an earlier run's last freeze is never left out by itself, at a start or turned on: it names the program last drawn,
     # which may be one every frame draws; the screen then went black at every start)
     need("skip_freeze(f.key)" not in menu and "freeze_skip_suspect" not in menu,
@@ -282,11 +295,10 @@ def sources():
          "a lost device, or the hang watch, ends the game before the program it stopped on is left out and saved")
     need('mine |= key == "gpu_skip";' in menu and 'fprintf(f, "gpu_skip=%s\\n", gpu_skip::to_text().c_str());' in menu and
          'if (!strcmp(line, "gpu_skip")) gpu_skip::from_text(eq + 1);' in menu, "gpu_skip= is not kept, written and read")
-    need("else if (press[7] && is_freeze_row(r))" not in menu, "the GPU freeze shader row is a flag: A or Enter turns it, not a Skip of its own")
-    press = menu[menu.index("else if (press[7] && is_skipped_row(r))"):]
-    press = press[:press.index("else if (press[7] && &r == &rows[kBugReportRow])")]
+    need(".on_activate" not in row("gpu_freeze_shader"), "the GPU freeze shader row is a flag: A or Enter turns it, not a Skip of its own")
+    press = body(menu, "void menu_skipped_restore() {")
     need("gpu_skip::restore_all()" in press and press.count("save()") == 1, "Enter on Skipped shaders does not restore (the builder's too) and save")
-    need("gpu_skip::total()" in body(menu, "std::string skipped_cell(") and "gpu_skip::describe()" in body(menu, "const char* freeze_hint("),
+    need("gpu_skip::total()" in body(menu, "std::string skipped_cell(") and "gpu_skip::describe()" in body(menu, "const char* skipped_hint("),
          "the Skipped shaders row does not count and list the builder's too")
     # the watchdog
     freeze = ps5[ps5.index('ps5_write_crash_trace("GPU_FREEZE_2S", room >> 20);'):]

@@ -22,17 +22,20 @@ def main():
     p.add_argument("--source", type=Path, default=ROOT / "gpu/vk/vk_menu.cpp")
     a = p.parse_args()
     fn = block(a.source.read_text(encoding="utf-8"), "void menu_record(")
-    fixture = r'''#include <algorithm>
+    colour_mode = 2 if "int colour_vision" in fn else 0
+    fixture = f"#define EXPECTED_COLOUR_MODE {colour_mode}\n" + r'''#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL:%d %s\n", __LINE__, #x); std::exit(1); } } while (0)
 using VkCommandBuffer = int;
-struct { bool show_fps = false; } opts;
+struct { bool show_fps = false; int show_memory_graph = 0, show_clock = 0; } opts;   // (longshot: the memory graph and clock, off here)
 std::atomic<bool> open_now{false}, startup_on{false};
 std::string calls;
+std::mutex ui_record_mu;   // (vk_menu.cpp's: one Dear ImGui frame at a time)
 bool can_draw = true;
 float ease_step = 0;
 int64_t prof_now() { return 1000; }
@@ -40,7 +43,11 @@ namespace ui {
 struct Ctx {};
 bool begin(uint32_t, uint32_t) { calls += "b"; return can_draw; }
 void idle() { calls += "i"; }
-void record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h) { CHECK(cmd == 1 && index == 2 && w == 640 && h == 360); calls += "r"; }
+void record(VkCommandBuffer cmd, uint32_t index, uint32_t w, uint32_t h, int colour_mode = 0) {
+    CHECK(cmd == 1 && index == 2 && w == 640 && h == 360);
+    CHECK(colour_mode == EXPECTED_COLOUR_MODE);
+    calls += "r";
+}
 }
 namespace mkwvk::rec {   // (RX_VK_RECORDER: the boundary before each Dear ImGui recording, logged as "d")
 enum Bound { B_DIRECT };
@@ -53,6 +60,7 @@ bool prebake_needed(uint32_t, uint32_t) { return resized; }
 void draw_startup(ui::Ctx&) { calls += "s"; }
 void draw_menu(ui::Ctx&) { calls += "m"; }
 void draw_fps(ui::Ctx&, bool under_banner) { calls += under_banner ? "F" : "f"; }
+void draw_clock(ui::Ctx&) { calls += "c"; }
 ''' + fn + r'''
 int main() {
     for (bool startup : {false, true}) for (bool fps : {false, true}) for (bool menu : {false, true}) for (bool can : {true, false}) {
@@ -84,6 +92,8 @@ int main() {
     with tempfile.TemporaryDirectory(prefix="fps-overlay-") as tmp:
         cpp = Path(tmp) / "fixture.cpp"
         exe = Path(tmp) / "fixture"
+        if colour_mode:
+            fixture = fixture.replace("menu_record(1, 2, 640, 360)", "menu_record(1, 2, 640, 360, EXPECTED_COLOUR_MODE)")
         cpp.write_text(fixture, encoding="utf-8")
         subprocess.run([a.cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", str(cpp), "-o", str(exe)], check=True)
         subprocess.run([str(exe)], check=True)

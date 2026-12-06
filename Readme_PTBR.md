@@ -35,7 +35,7 @@ Nintendo Switch 2, com um **builder** para Windows, Linux e macOS.
 
 ## Como funciona
 
-1. O builder lê o programa ARM64 do jogo no seu `.nup` e o traduz para C (`nx2/lift.py`).
+1. O builder lê o programa ARM64 do jogo no seu `.nup` e o traduz para LLVM IR (`longshot-builder`, em Rust).
 2. Esse C é compilado para o PS5 (`x86_64-sie-ps5`) e ligado ao runtime do Longshot (`host/`), que faz o papel do
    sistema do Switch, e ao renderizador Vulkan (`gpu/vk/`), que reproduz os gráficos NVN2 do jogo no RADV, o driver
    Vulkan do Mesa para GPUs AMD, portado para o PS5 (`PS5_Vulkan`).
@@ -222,7 +222,7 @@ aplicar.
 - Um arquivo de mod maior que o original precisa de espaço na tabela de tamanhos de recursos do jogo.
 - ZIPs ativos são extraídos para `mod_cache/`; essa pasta pode ser apagada com o jogo fechado.
 
-Regras completas, limites e o formato dos arquivos: [docs/mods.md](docs/mods.md).
+Regras completas, limites e o formato dos arquivos: [docs/dev/reference/mods.md](docs/dev/reference/mods.md).
 
 ---
 
@@ -310,7 +310,7 @@ Depois de uma atualização que muda o renderizador, apagar `cache/` e `radv-sha
 
 ## Para desenvolvedores
 
-- Guia de desenvolvimento: [docs/development.md](docs/development.md). Port para PS5: [docs/PS5.md](docs/PS5.md) e
+- Guia de desenvolvimento: [docs/dev/README.md](docs/dev/README.md). Port para PS5: [docs/PS5.md](docs/PS5.md) e
   [ps5/README.md](ps5/README.md).
 - O kit (tudo do título que não é o jogo) é montado por `ps5/builder/build_kit.sh`; os pacotes por
   `ps5/builder/package.py`. O workflow **Builder release** monta e anexa os pacotes quando uma release é publicada.

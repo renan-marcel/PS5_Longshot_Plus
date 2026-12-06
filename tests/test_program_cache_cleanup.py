@@ -37,6 +37,13 @@ def block(text, marker):
     return text[start:end]
 
 
+def payload_functions(cache):
+    """program_cache_payload's template and both its overloads (longshot: a std::vector's and a ScratchBuf's, zone_scratch.h)"""
+    at = cache.index("template <typename ResizeFn>\nbool program_cache_payload_impl(")
+    end = cache.index("\n}\n", cache.index("ScratchBuf<uint8_t>& plain, const uint8_t** payload")) + 3
+    return cache[at:end]
+
+
 class CacheModuleCleanupTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -57,7 +64,7 @@ class CacheModuleCleanupTests(unittest.TestCase):
         if 'struct Reader {' not in serialization:   # (the Reader is vk_progcache.h's, shared with vk_shader.cpp)
             serialization = block(source, 'struct Reader {') + ';\n' + serialization
         functions += '\n' + serialization + block(source, 'void program_cache_save(')
-        functions += '\n' + block(source, 'bool program_cache_payload(')
+        functions += '\n' + payload_functions(source)
         functions += '\n' + block(source, 'bool zstd_record_plain(')
         functions += '\n' + block(source, 'void program_cache_read(')
         # (a compute program's variants read without their code, which program_cache_load does for a compute key:
@@ -85,8 +92,11 @@ class CacheModuleCleanupTests(unittest.TestCase):
             raise AssertionError(result.stdout + result.stderr)
 
     def run_case(self, name):
-        result = subprocess.run([str(self.executable), name], capture_output=True, text=True, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # (each case twice: each stage's SPIR-V in its record, and in the shader store, gpu/vk/spirv_pack.h)
+        with tempfile.TemporaryDirectory(prefix='longshot-cache-store-') as store:
+            for extra in ([], [store]):
+                result = subprocess.run([str(self.executable), name, *extra], capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, ' '.join([name, *extra]) + ': ' + result.stdout + result.stderr)
 
     def test_second_module_failure(self):
         self.run_case('second')

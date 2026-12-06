@@ -66,6 +66,9 @@ void hos_ps5_klog_now(const char *fmt, ...) {
     line[n] = '\n', line[n + 1] = 0;
     sceKernelDebugOutText(0, line);
 }
+/* (host/ps5/trace_ps5.c: a line in /app0/longshot_trace.txt, on the disk when it returns) */
+void hos_ps5_trace(const char *fmt, ...);
+void hos_ps5_trace_start(void);
 
 /* ---- the guest window ---------------------------------------------------------------------------------------- */
 enum { U_RESERVED = 0, U_COMMITTED = 1 };
@@ -918,8 +921,11 @@ uintptr_t hos_ps5_exe_base(void) {
 }
 
 /* ---- the end: the shell closes the title (exit() and _exit are a crash report) ---- */
+void hos_ps5_mic_end(void);   /* (host/ps5/hos_sdl_ps5.c: the microphone's port closed, its thread ended; HOS_PS5_MIC=1) */
 void hos_ps5_exit(int code) {
     fprintf(stderr, "[ps5] exit %d: asking the shell to close the title\n", code);
+    hos_ps5_trace("exit %d: the title asked the console to close it", code);
+    hos_ps5_mic_end();   /* (300 ms at most; nothing when the microphone was never opened) */
     fflush(NULL);
     (void)sceSystemServiceLoadExec("exit", NULL);
     for (;;) sceKernelUsleep(100000);
@@ -933,6 +939,7 @@ void hos_ps5_exit(int code) {
 static void notify_player(const char *text);
 void hos_ps5_restart(const char *why) {
     fprintf(stderr, "[ps5] restart: %s: the title starts again\n", why);
+    hos_ps5_mic_end();   /* (the microphone's port given back first: the start it makes opens its own) */
     fflush(NULL);
     /* (the start it makes knows itself by this file, which host/hos_main.c deletes: LoadExec's arguments do not reach it) */
     FILE *m = fopen("/app0/restarted.txt", "w");
@@ -1123,6 +1130,38 @@ __attribute__((constructor)) void hos_ps5_clock_init(void) {
     hos_ps5_ns0 = (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
     __atomic_store_n(&hos_ps5_tsc_mult, (uint64_t)(((unsigned __int128)1000000000ull << 32) / hz), __ATOMIC_RELEASE);
     fprintf(stderr, "[ps5] clock: the time stamp counter at %llu Hz\n", (unsigned long long)hz);
+}
+
+/* clock_gettime for the whole title: the monotonic clocks from the time stamp counter, as QueryPerformanceCounter above.
+   The kernel's is a system call here, about 3.4 us each on a PS5 Pro, and the renderer and the driver read the clock
+   per draw and per query: in Kokiri Forest (3,180 draws a frame) the replay thread spent 23% of its time in it, half
+   under std::chrono::steady_clock::now in temporal_note_skinned_draw (four reads a skinned draw, 250 of them a
+   frame) and half under RADV's vkGetQueryPoolResults (os_time_get_absolute_timeout, once a query read). Defined in the
+   executable, it is the one libc++ and the driver, linked in, call. The other clocks, and the first reads before the
+   counter's rate is known, are the kernel's (sceKernelClockGettime, the same function under its other name).
+   HOS_PS5_FAST_CLOCK=0: the kernel's for all, for an A/B. */
+int sceKernelClockGettime(int id, struct timespec *ts);
+static int ps5_fast_clock = 1;
+void hos_ps5_clock_env(void) {
+    const char *e = getenv("HOS_PS5_FAST_CLOCK");
+    if (e && *e == '0') __atomic_store_n(&ps5_fast_clock, 0, __ATOMIC_RELEASE);
+    fprintf(stderr, "[ps5] clock: clock_gettime's monotonic clocks %s (HOS_PS5_FAST_CLOCK)\n",
+            ps5_fast_clock ? "from the time stamp counter" : "from the kernel");
+}
+int clock_gettime(clockid_t id, struct timespec *ts) {
+    const uint64_t mult = __atomic_load_n(&hos_ps5_tsc_mult, __ATOMIC_ACQUIRE);
+    if (mult && ts && (id == CLOCK_MONOTONIC || id == CLOCK_MONOTONIC_PRECISE || id == CLOCK_MONOTONIC_FAST) &&
+        __atomic_load_n(&ps5_fast_clock, __ATOMIC_RELAXED)) {
+        const int64_t ns = hos_ps5_ns0 + (int64_t)(((unsigned __int128)(__builtin_ia32_rdtsc() - hos_ps5_tsc0) * mult) >> 32);
+        ts->tv_sec = ns / 1000000000LL;
+        ts->tv_nsec = ns % 1000000000LL;
+        return 0;
+    }
+    if (sceKernelClockGettime((int)id, ts) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
 }
 
 static void file_probe_at(const char *dir) {
@@ -1485,9 +1524,10 @@ static void notify_player(const char *text) {   /* (a notification on the consol
     snprintf(note.message, sizeof note.message, "%s", text);
     (void)sceKernelSendNotificationRequest(0, &note, sizeof note, 0);
 }
+void hos_ps5_notify(const char *text) { notify_player(text); }   /* (host/ps5/migrate_id.c) */
 static uint64_t floor_bytes(void) {
     const char *e = getenv("HOS_PS5_MEM_FLOOR_MB");
-    return (e && *e ? strtoull(e, NULL, 10) : 220) << 20;
+    return (e && *e ? strtoull(e, NULL, 10) : 192) << 20;
 }
 static const char *const trace_paths[2] = {"/data/homebrew/PPSA99198/logs/crash_trace.txt",
                                            "/data/longshot/PPSA99198/logs/crash_trace.txt"};
@@ -1722,7 +1762,6 @@ static void *memory_floor_watch(void *unused) {
         }
         zone_boost_update_mem(room >> 20, floor >> 20);
         if (room < floor) {
-            ps5_write_crash_trace("MEMORY_FLOOR_EXIT", room >> 20);
             int64_t at = 0;
             size_t largest = 0;
             sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &at, &largest);
@@ -1736,6 +1775,12 @@ static void *memory_floor_watch(void *unused) {
                     (unsigned long long)(floor >> 20), (unsigned long long)(sceKernelGetDirectMemorySize() >> 20),
                     (unsigned long long)(committed_bytes >> 20), (unsigned long long)(heap.mapped_bytes >> 20),
                     (unsigned long long)(__atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) >> 20));
+            hos_ps5_trace("memory floor: %llu MiB of direct memory free (largest piece %llu MiB, %llu pieces), under the floor "
+                          "of %llu MiB: the title closes itself (guest pages %llu MiB, heap %llu MiB, the driver's buffers %llu MiB)",
+                          (unsigned long long)(room >> 20), (unsigned long long)(largest >> 20), (unsigned long long)pieces,
+                          (unsigned long long)(floor >> 20), (unsigned long long)(committed_bytes >> 20),
+                          (unsigned long long)(heap.mapped_bytes >> 20),
+                          (unsigned long long)(__atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) >> 20));
             /* (after the breakdown: the report's log.txt then has it) */
             hos_ps5_bug_report("crash", "MEMORY_FLOOR_EXIT", "the title closed itself: the console was running out of memory");
             {   /* (what the first start's pipeline build has under way, if it is building: gpu/vk/vk_draw.cpp) */
@@ -1759,13 +1804,14 @@ static void *memory_floor_watch(void *unused) {
             mem_write("floor", room, started_ms);
             hos_ps5_exit(3);
         }
-        sceKernelUsleep(room < floor + (1600ull << 20) ? 15000 : 150000);
+        sceKernelUsleep(room < (1ull << 30) ? 25000 : 250000);
     }
     return NULL;
 }
 /* (host/hos_main.c: after longshot_env.txt is read, which may set the floor) */
 void hos_ps5_memory_floor_start(void) {
     asset_prefetch_on_zone(mem_on_zone);
+    hos_ps5_trace_start();   /* (its own switch, HOS_PS5_TRACE; before the floor's: the trace is there with the floor off too) */
     if (!floor_bytes()) {
         fprintf(stderr, "[ps5] memory floor: off (HOS_PS5_MEM_FLOOR_MB=0)\n");
         return;

@@ -36,7 +36,7 @@ User-provided .nup (or extracted exefs/romfs)
 
 ## Where to continue reading
 
-- [Development guide](development.md): prerequisites, build commands, environment switches, and local run workflows.
+- [Developer docs](dev/README.md): setup, building and running, the reference pages; the switches in [dev/reference/switches.md](dev/reference/switches.md).
 - [Design notes](design.md): GPU replay architecture and invariants.
 - [PS5 target guide](PS5.md): console build, memory layout, platform differences, and test observations.
 - [PS5 builder guide](../ps5/builder/README.md): user-facing title-folder preparation.

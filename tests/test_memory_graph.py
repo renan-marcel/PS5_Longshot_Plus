@@ -28,7 +28,8 @@ def main():
     fps = (ROOT / "gpu/vk/vk_fps.cpp").read_text(encoding="utf-8")
     options = (ROOT / "gpu/vk/vk_menu.h").read_text(encoding="utf-8")
 
-    need(re.search(r"#define MKWVK_API_VERSION 29\b", api), "the memory callback needs API version 29")
+    version = re.search(r"#define MKWVK_API_VERSION (\d+)", api)
+    need(version and int(version.group(1)) >= 50, "the memory callback needs API version 50 or later")
     need(re.search(r"int \(\*memory_usage\)\(uint64_t \*used, uint64_t \*total\);", api),
          "MkwVkHost does not expose used and total game memory")
     need("*used = hos_used_memory(hos_program_size);" in backend and "*total = hos_total_memory;" in backend,
@@ -37,10 +38,15 @@ def main():
          "vk_host does not install the memory callback")
 
     need("int show_memory_graph = 0;" in options, "the new option is not off by default")
-    row = re.search(r'\{TAB_GAMEPLAY, "Memory Graphy", &opts\.show_memory_graph, 0, 1, 1, tx_onoff,', menu)
-    fps_row = menu.index('{TAB_GAMEPLAY, "FPS counter", &opts.show_fps')
-    graph_row = menu.index('{TAB_GAMEPLAY, "Memory Graphy", &opts.show_memory_graph')
-    need(row and graph_row > fps_row, "Memory Graphy is not a Gameplay On/Off row directly after FPS counter")
+    # (the row: a module of the Insert menu, gpu/vk/menu/overlay_extras.cpp, right after the FPS counter's (fps_counter.cpp,
+    # order 100) on the Gameplay tab)
+    module = (ROOT / "gpu/vk/menu/overlay_extras.cpp").read_text(encoding="utf-8")
+    fps_module = (ROOT / "gpu/vk/menu/fps_counter.cpp").read_text(encoding="utf-8")
+    row = re.search(r'\.key = "memory_graphy",\s*\.label = "Memory Graphy",.*?\.kind = menu::Kind::Toggle,\s*'
+                    r'\.value = &opts\.show_memory_graph,.*?menu::before\("bug_report"\)\.order\((\d+)\)', module, re.S)
+    fps_row = re.search(r'\.key = "fps_counter",.*?menu::before\("bug_report"\)\.order\((\d+)\)', fps_module, re.S)
+    need(row and fps_row and int(fps_row.group(1)) < int(row.group(1)) < int(fps_row.group(1)) + 10,
+         "Memory Graphy is not a Gameplay On/Off row directly after FPS counter")
     need("memory_graphy" in options, "the persisted option key is not documented in Options")
     need("fps_memory_graph_now.store(opts.show_memory_graph != 0" in menu,
          "menu initialization or updates do not gate sampling with the option")
@@ -48,7 +54,7 @@ def main():
          "the memory graph is not drawn when the FPS counter is disabled")
     need("summary.min_used" in menu and "summary.max_used" in menu and '"Used"' in menu and '"Free"' in menu,
          "the overlay does not draw used/free values and minimum/maximum used memory")
-    need("fps_memory_graph_now.load" in fps and "memory_stats::kSampleNs" in fps,
+    need("fps_memory_graph_now.load" in fps and "memory_graph_stats::kSampleNs" in fps,
          "memory samples are not gated or time-limited")
 
     with tempfile.TemporaryDirectory(prefix="memory-graph-") as tmp:

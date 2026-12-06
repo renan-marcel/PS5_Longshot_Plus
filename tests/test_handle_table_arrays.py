@@ -53,16 +53,21 @@ def main():
     texture_pass = (root / 'gpu/vk/eden/shader_recompiler/ir_opt/texture_pass.cpp').read_text(encoding='utf-8')
     shader = (root / 'gpu/vk/vk_shader.cpp').read_text(encoding='utf-8')
     draw = (root / 'gpu/vk/vk_draw.cpp').read_text(encoding='utf-8')
+    binding_h = (root / 'gpu/vk/storage_binding.h').read_text(encoding='utf-8')
 
     extracted = '\n'.join([
         'namespace Shader {',
         block(info_h, 'enum class HandleOp : u32 {'),
         block(info_h, 'template <typename ReadCbuf, typename ReadStorage>\nstd::optional<u32> EvaluateHandleProgram('),
+        # (the simulated-turf private storage buffers' encoding, which stage_storage_base reads through)
+        info_h[info_h.index('inline constexpr u32 kSimTurfStorageBit'):info_h.index('[[nodiscard]] constexpr u32 SimTurfStorageOrig(')],
+        block(info_h, '[[nodiscard]] constexpr u32 SimTurfStorageOrig('),
         '}',
         'namespace Shader::Optimization {',
         block(texture_pass, 'size_t HandleOperands(HandleOp op)'),
         block(texture_pass, 'void TrimTrailingTees(std::vector<u32>& code)'),
         '}',
+        block(binding_h, 'constexpr uint64_t storage_binding_start('),
         block(shader, 'uint64_t stage_storage_base('),
         block(shader, 'uint32_t stage_storage_word('),
         block(shader, 'uint32_t stage_handle(const NvnState& s, const Stage& st, uint32_t program, uint32_t element)'),
@@ -85,7 +90,7 @@ def main():
 #include <vector>
 using u32 = uint32_t; using s32 = int32_t; using u64 = uint64_t;
 namespace Shader {
-struct StorageBufferDescriptor { u32 cbuf_index, cbuf_offset; };
+struct StorageBufferDescriptor { u32 cbuf_index, cbuf_offset, count = 1; };
 struct Info {
  static constexpr size_t MAX_SSBOS{64};
  std::vector<StorageBufferDescriptor> storage_buffers_descriptors;
@@ -102,6 +107,8 @@ uint32_t stage_cbuf_word(const NvnState&, const Stage&, uint32_t index, uint32_t
  ++cbuf_reads; return index == 3 && offset / 4 < 64 ? bank[offset / 4] : 0;
 }
 bool env_on(const char*) { return false; }
+uint64_t binding_align = 16;   // (vk_internal.h's storage_binding_align: the device's, 256 on the console)
+uint64_t storage_binding_align() { return binding_align; }
 void logf(const char*, ...) {}
 bool ub_read(uint64_t addr, void* out, size_t n) {
  ++memory_reads; uint32_t v = addr >= 0x10000 && addr < 0x10000 + 4096 ? memory[(addr - 0x10000) / 4] : 0; std::memcpy(out, &v, n);
@@ -157,6 +164,23 @@ int main() {
  u32 none[4]{1, 1, 1, 1};
  stage_handles(s, st, 9, 4, none);
  eq(none[0] | none[3], 0, "an unknown program gives no handles");
+ // a buffer that does not start on the binding's alignment: the translation counts its offsets from the address rounded
+ // down, the rest of the address in the offset. The table at 0x10040, bound from 0x10000 at 256 bytes: entry k's handle
+ // at 0x40 + 96k + 4 of the binding
+ binding_align = 256;
+ bank[4] = 0x10040;
+ for (u32 k = 0; k < 8; k++) memory[(96 * k + 4) / 4] = 0xdead;
+ for (u32 k = 0; k < 8; k++) memory[(0x40 + 96 * k + 4) / 4] = 0x200 + k;
+ st.info.handle_programs = {{u32(Op::Index), u32(Op::Immediate), 96, u32(Op::Mul), u32(Op::Immediate), 0x44, u32(Op::Add),
+                             u32(Op::Storage), 0}};
+ stage_handles(s, st, 0, 8, out);
+ for (u32 k = 0; k < 8; k++) eq(out[k], 0x200 + k, "a table off the binding's alignment, entry k");
+ // at 16 bytes that address is on the boundary: the offsets are from the address itself
+ binding_align = 16;
+ st.info.handle_programs = {{u32(Op::Index), u32(Op::Immediate), 96, u32(Op::Mul), u32(Op::Immediate), 4, u32(Op::Add),
+                             u32(Op::Storage), 0}};
+ stage_handles(s, st, 0, 8, out);
+ for (u32 k = 0; k < 8; k++) eq(out[k], 0x200 + k, "the same table at 16 bytes, entry k");
  if (!failures) std::cout << "handle table checks passed\n";
  return failures ? 1 : 0;
 }
@@ -215,15 +239,6 @@ int main() {
         require(tables, f'need("{limit}", l.{limit}, ', 'the log line names the limit that turned handle tables off')
     stamp = block(shader, 'uint64_t translator_stamp() {')
     require(stamp, 'if (!handle_tables_on()) {', 'programs translated without handle tables must not share the cache')
-    # The offline copies of host_info: a bank baked offline must be translated as a live run with the same stamp is
-    bake = (root / 'nx2/bake_ds/bake_ds.cpp').read_text(encoding='utf-8')
-    require(block(bake, 'Shader::HostTranslateInfo host_info() {'), 'h.support_handle_table_arrays = g_handle_tables;',
-            'bake_ds translates with handle tables as live does')
-    require(block(bake, 'uint64_t disk_stamp(uint64_t translator_stamp, uint32_t depth) {'), 'if (!g_handle_tables) {',
-            'a bank baked without handle tables carries live\'s "nhtb" word')
-    batch = (root / 'gpu/shaderbatch.cpp').read_text(encoding='utf-8')
-    require(block(batch, 'Shader::HostTranslateInfo make_host() {'), 'h.support_handle_table_arrays = true;',
-            'shaderbatch translates with handle tables as live does')
     pointer = block(draw, 'bool handle_is_storage_pointer(')
     require(pointer, 'if (d.handle_is_pointer_word) return true;', 'a pointer word binds no texture')
     require(draw, 'stage_handles(s, st, d.handle_program, d.count, table.data(), p.key);', 'the draw binds every entry of a handle table')

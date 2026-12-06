@@ -2,11 +2,16 @@
    PS5_VulkanTemplate's titles make it: skills/ps5-homebrew/references/vulkan-on-radv.md), the controller is the
    DualSense of the user who started the title (scePad, host/ps5/platform.c), and the sound is the system user's main
    port (sceAudioOut, 48 kHz stereo 16-bit). Everything that reads these (host/posix/display_sdl.c, host/pad_sdl.c,
-   win32_posix.c's waveOut) is the Linux build's, unchanged. No keyboard, mouse or microphone on the console here.
+   win32_posix.c's waveOut) is the Linux build's, unchanged. No keyboard or mouse on the console here; the microphone is
+   that DualSense's (host/ps5/ps5_mic.h; HOS_PS5_MIC=0: none).
 
    HOS_PS5_DISPLAY=<width>x<height>: the display mode (3840x2160, 2560x1440 or 1920x1080; default 1920x1080, the size
    the renderer's default output 2048x1152 is closest to). The 59.94 Hz mode of that size is taken: the game paces to
-   60. */
+   60.
+
+   The ocarina hears player 0's DualSense microphone (sceAudioIn): on, as the controller has its own mute button, which
+   gives the game silence. HOS_PS5_MIC=0 (in longshot_env.txt): the game is told there is no microphone and nothing calls
+   sceAudioIn. */
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -25,13 +30,16 @@
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance instance, const char *name);   /* (RADV, linked in) */
 
 int hos_sdl_load(void) { return 3; }   /* (SDL3's numbering for everything below) */
+static void mic_start(void);
 int hos_sdl_init(uint32_t subsystems) {
     static int pads;
-    if ((subsystems & HOS_SDL_GAMEPAD) && !pads) pads = 1, pad_open();
+    /* (the microphone's port right after the controllers: early, before the game's memory is taken; not with HOS_PS5_MIC=0) */
+    if ((subsystems & HOS_SDL_GAMEPAD) && !pads) pads = 1, pad_open(), mic_start();
     return 1;
 }
 void hos_sdl_hint(const char *name, const char *value) { (void)name, (void)value; }
-const char *hos_sdl_error(void) { return "not on the console"; }
+static const char *last_error = "not on the console";   /* (or why the microphone was not opened: nn_audio_in.c logs it) */
+const char *hos_sdl_error(void) { return last_error; }
 void hos_sdl_identity(const char *name, const char *app_id) { (void)name, (void)app_id; }
 
 /* ---- the display ---- */
@@ -59,11 +67,14 @@ static void mode_wanted(void) {
     fclose(f);
 }
 static int window_token;
-void *hos_sdl_window(const char *title, int width, int height) {
-    (void)title, (void)width, (void)height;
+void *hos_sdl_window(const char *title, int width, int height, int hidden) {
+    (void)title, (void)width, (void)height, (void)hidden;   /* (the console's screen is never hidden) */
     mode_wanted();
     return &window_token;
 }
+int hos_sdl_show_window(void *window) { (void)window; return 1; }
+/* (the mouse's cursor over the window, hidden while a controller or the keys are used: the console has none) */
+void hos_sdl_cursor(int shown) { (void)shown; }
 void hos_sdl_fullscreen(void *window, int on) { (void)window, (void)on; }
 void hos_sdl_relative_mouse(void *window, int on) { (void)window, (void)on; }
 int hos_sdl_desktop_size(int *width, int *height) {
@@ -74,6 +85,15 @@ int hos_sdl_desktop_size(int *width, int *height) {
 int hos_sdl_refresh_mhz(void *window) { (void)window; return mode_mhz; }
 void hos_sdl_pixel_size(void *window, int *width, int *height) { (void)window; *width = mode_w, *height = mode_h; }
 void hos_sdl_window_size(void *window, int *width, int *height) { (void)window; *width = mode_w, *height = mode_h; }
+/* (one display, the console's own, always the whole screen: nothing to list and no other to move to) */
+struct MkwVkMonitor;
+int hos_sdl_monitor_list(void *window, struct MkwVkMonitor *out, uint32_t *tokens, int cap) {
+    (void)window, (void)out, (void)tokens, (void)cap;
+    return 0;
+}
+uint32_t hos_sdl_window_display(void *window) { (void)window; return UINT32_MAX; }
+int hos_sdl_fullscreen_target(void *window, int on, uint32_t token) { (void)window, (void)on, (void)token; return 1; }
+int hos_sdl_is_fullscreen(void *window) { (void)window; return 1; }
 void hos_sdl_icon(void *window, const char *png) { (void)window, (void)png; }
 
 /* The plane surface of the display mode of the wanted size, 59.94 Hz where the display offers it (the modes come
@@ -172,184 +192,122 @@ static void audio_fill(int16_t *frames, int count, void *user) {
             }
         }
 }
-int hos_sdl_audio_open(int freq, int channels, int s16, void (*pull)(void *user, uint8_t *out, int len), void *user) {
+/* (one output, the console's: no device to choose, and its token is the stream's handle) */
+static int audio_token;
+void *hos_sdl_audio_open(unsigned device, int freq, int channels, int s16, int frames,
+                         void (*pull)(void *user, uint8_t *out, int len), void *user) {
+    (void)device, (void)frames;   /* (the block's size is the console's audio port's) */
     if (freq != 48000) hos_log("ps5: the game's sound is %d Hz, played as 48000", freq);
-    if (channels < 1 || channels > 8) return 0;
+    if (channels < 1 || channels > 8) return NULL;
     audio_pull = pull, audio_user = user, audio_channels = channels, audio_s16 = s16;
-    return audio_start(audio_fill, NULL);
+    return audio_start(audio_fill, NULL) ? &audio_token : NULL;
 }
+void hos_sdl_audio_close(void *audio) { if (audio) audio_stop(); }
+int hos_sdl_audio_alive(void *audio) { return audio != NULL; }
 int hos_sdl_audio_channels(void) { return 2; }
-
-/* ---- microphones: PS5 AudioIn via libps5platform ---- */
-struct ps5_mic_handle {
-    pthread_mutex_t mu;
-    ps5_microphone_t *dev;
-    int freq;
-    int channels;
-    uint16_t sdl_format;
-    unsigned hw_rate;
-    unsigned frames_per_read;
-    int silent_state;
-    int fatal_error;
-    ps5_mic_ring_t ring;
-    ps5_mic_resampler_t resampler;
-};
-
-static int mic_log_enabled(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("HOS_MIC_LOG") != NULL;
-    return on;
+/* (upstream v3.1.0's DualSense sound, fine haptics and HID writes, and a pad's transport and product: none through
+   this layer on the console, each answer the one that means so) */
+/* (the output devices' list: weak references in audio_output_devices.c until upstream v3.1.0, strong since. None to
+   choose on the console: no device listed, and a saved one resolves to none, the default) */
+int hos_sdl_output_count(void) { return 0; }
+int hos_sdl_output_info(int index, char *id, int id_capacity, char *name, int name_capacity) {
+    (void)index, (void)id, (void)id_capacity, (void)name, (void)name_capacity;
+    return 0;
 }
-
-static void ps5_mic_drain_locked(struct ps5_mic_handle *h) {
-    if (!h || !h->dev || h->fatal_error) return;
-    ps5_microphone_stats_t stats;
-    memset(&stats, 0, sizeof(stats));
-    ps5_microphone_get_stats(h->dev, &stats);
-    const int was_silent = h->silent_state;
-    h->silent_state = stats.silent_state;
-    if (stats.sample_rate && stats.sample_rate != h->hw_rate) {
-        h->hw_rate = stats.sample_rate;
-        ps5_mic_resampler_init(&h->resampler);
-    }
-    if (!was_silent && h->silent_state) {
-        ps5_mic_ring_clear(&h->ring);
-        ps5_mic_resampler_init(&h->resampler);
-    }
-    int16_t raw[512];
-    int16_t resampled[2048];
-    for (int iter = 0; iter < 16; iter++) {
-        const int n = ps5_microphone_read(h->dev, raw, 512, 0);
-        if (n == 0) break;
-        if (n < 0) {
-            h->fatal_error = 1;
-            break;
-        }
-        if (h->silent_state) continue;
-        const size_t out_n = ps5_mic_resample(
-            &h->resampler, raw, (size_t)n, h->hw_rate, (unsigned)h->freq, resampled, 2048);
-        /* DualSense AudioIn returns unboosted raw ADC levels; apply +6 dB (2x) saturated gain
-         * so voice/humming reaches the ocarina threshold without clipping. */
-        for (size_t i = 0; i < out_n; i++) {
-            int32_t v = (int32_t)resampled[i] * 2;
-            if (v > 32767) v = 32767;
-            else if (v < -32768) v = -32768;
-            resampled[i] = (int16_t)v;
-        }
-        ps5_mic_ring_push(&h->ring, resampled, out_n);
-    }
-    if (stats.last_error < 0 && h->ring.count == 0 && h->silent_state == 0) {
-        h->fatal_error = 1;
-    }
+int hos_sdl_output_resolve(const char *id) { (void)id; return -1; }
+int hos_sdl_output_channels(int index) { (void)index; return 0; }
+int hos_sdl_pad_audio_endpoint(void *pad) { (void)pad; return -1; }
+int hos_sdl_pad_headphones(void *pad) { (void)pad; return -1; }
+uint16_t hos_sdl_pad_product(void *pad) { (void)pad; return 0; }
+int hos_sdl_pad_wireless(void *pad) { (void)pad; return -1; }
+/* (a virtual pad is another program's on a PC: the console's pad is the DualSense itself) */
+int hos_sdl_pad_virtual(int32_t id, int open_index) { (void)id; (void)open_index; return 0; }
+int hos_sdl_pad_rumble_triggers(void *pad, uint16_t left, uint16_t right, uint32_t ms) {
+    (void)pad, (void)left, (void)right, (void)ms;
+    return 0;
 }
+const char *hos_sdl_pad_path(void *pad) { (void)pad; return ""; }
+int hos_sdl_hid_can(void) { return 0; }
+void *hos_sdl_hid_open(const char *path) { (void)path; return NULL; }
+int hos_sdl_hid_write(void *hid, const void *data, int size) { (void)hid, (void)data, (void)size; return -1; }
+void hos_sdl_hid_close(void *hid) { (void)hid; }
 
-int hos_sdl_mic_list(uint32_t *ids, char (*names)[128], int max) {
-    if (max <= 0 || pad_initial_user_id() < 0) return 0;
-    if (ids) ids[0] = 1;
-    if (names) snprintf(names[0], 128, "PS5 Input");
-    return 1;
+/* ---- the microphone: player 0's DualSense's, through sceAudioIn (host/nn_audio_in.c's streams: the
+   ocarina played by voice or humming). host/ps5/ps5_mic.h (GPL-3.0-or-later; from Grapnel, after mihawk-99's PS5_RetroArch)
+   does the work; here are the console's calls it is given. The list has one microphone, "DualSense microphone", while
+   player 0's controller is there; the default (id 0) is the same one, so the menu's Microphone row works as on a PC.
+   On unless HOS_PS5_MIC=0: the controller's own mute button gives the game silence. With HOS_PS5_MIC=0 the game is told
+   there is none and nothing calls sceAudioIn: only the module comes in with the title's other system modules
+   (ps5/stubs/audio_in_link_stub.c). The switch is read at the first call, from
+   hos_sdl_init's controllers (after longshot_env.txt is read) or the game's first microphone. HOS_PS5_MIC_TYPE=0: the
+   voice-chat port type tried before the general one ---- */
+int sceAudioInInit(void);
+int sceAudioInOpen(int32_t user, int32_t type, int32_t index, uint32_t grain, uint32_t rate, uint32_t param);
+int sceAudioInInput(int32_t port, void *pcm);
+int sceAudioInGetSilentState(int32_t port);
+int sceAudioInClose(int32_t port);
+int sceUserServiceGetInitialUser(int32_t *user_id);
+uint64_t hos_ps5_direct_room(void);   /* (host/ps5/win32_ps5.c) */
+#include "ps5_mic.h"
+#include "../../gpu/vk/compat/longshot_env.h"   /* (env_on: the switches' one rule) */
+static int mic_pad_there;   /* (player 0's controller, as the last hos_sdl_pads_update saw it: the list's thread is another) */
+static int32_t mic_user(void) {   /* (player 0's: the user who started the title, whose controller platform.c opened) */
+    int32_t user = -1;
+    return sceUserServiceGetInitialUser(&user) < 0 ? -1 : user;
 }
-
+static int mic_player(void) { return __atomic_load_n(&mic_pad_there, __ATOMIC_RELAXED); }
+static int mic_thread(void *(*main)(void *)) {   /* (once for the run) */
+    pthread_t t;
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, 128 << 10);
+    pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    const int r = pthread_create(&t, &a, main, NULL);
+    pthread_attr_destroy(&a);
+    return r;
+}
+static int64_t mic_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+static const char *mic_memory(char *buf, size_t cap) {
+    snprintf(buf, cap, " (direct memory free: %llu MiB)", (unsigned long long)(hos_ps5_direct_room() >> 20));
+    return buf;
+}
+static const HosPs5MicOps *mic_ops(void) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static HosPs5MicOps o;
+    static int made;
+    pthread_mutex_lock(&mu);
+    if (!made) {
+        const char *type = getenv("HOS_PS5_MIC_TYPE");
+        o = (HosPs5MicOps){sceAudioInInit, sceAudioInOpen, sceAudioInInput, sceAudioInGetSilentState, sceAudioInClose, mic_user,
+                           mic_player, mic_thread, mic_now_ns, hos_log, mic_memory, env_on_or("HOS_PS5_MIC", 1),
+                           !(type && type[0] == '0')};
+        made = 1;
+    }
+    pthread_mutex_unlock(&mu);
+    return &o;
+}
+static void mic_start(void) {   /* (hos_sdl_init's controllers: the port made early, before the game's memory is taken) */
+    static int done;
+    if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
+    hos_ps5_mic_prepare(mic_ops());
+}
+int hos_sdl_mic_list(uint32_t *ids, char (*names)[128], int max) { return hos_ps5_mic_list(mic_ops(), ids, names, max); }
 void *hos_sdl_mic_open(uint32_t id, int freq, int channels, uint16_t sdl_format) {
-    (void)id;
-    if (freq <= 0) freq = 48000;
-    if (channels <= 0) channels = 1;
-    const int user = pad_initial_user_id();
-    if (user < 0) return NULL;
-    ps5_microphone_options_t options;
-    memset(&options, 0, sizeof(options));
-    options.user_id = user;
-    options.sample_rate = 0; /* 48 kHz preferred, 16 kHz fallback */
-    options.frames_per_read = 256;
-    options.queue_frames = 4096;
-    ps5_microphone_t *dev = NULL;
-    const int rc = ps5_microphone_open(&dev, &options);
-    if (rc < 0 || !dev) {
-        if (mic_log_enabled())
-            hos_log("ps5_mic: open failed user=%d rc=0x%08x\n", user, (unsigned)rc);
-        return NULL;
-    }
-    ps5_microphone_stats_t stats;
-    memset(&stats, 0, sizeof(stats));
-    ps5_microphone_get_stats(dev, &stats);
-    struct ps5_mic_handle *h = (struct ps5_mic_handle *)calloc(1, sizeof(*h));
-    if (!h) {
-        ps5_microphone_close(dev);
-        return NULL;
-    }
-    pthread_mutex_init(&h->mu, NULL);
-    h->dev = dev;
-    h->freq = freq;
-    h->channels = channels;
-    h->sdl_format = sdl_format;
-    h->hw_rate = stats.sample_rate ? stats.sample_rate : (unsigned)freq;
-    h->frames_per_read = stats.frames_per_read ? stats.frames_per_read : 256;
-    h->silent_state = stats.silent_state;
-    ps5_mic_ring_init(&h->ring);
-    ps5_mic_resampler_init(&h->resampler);
-    if (mic_log_enabled())
-        hos_log("ps5_mic: opened user=%d hw_rate=%u target=%d frames=%u silent=0x%x\n",
-                user, h->hw_rate, h->freq, h->frames_per_read, (unsigned)h->silent_state);
-    return h;
+    void *const mic = hos_ps5_mic_open(mic_ops(), id, freq, channels, sdl_format);
+    if (!mic) last_error = hos_ps5_mic_error();
+    return mic;
 }
-
-int hos_sdl_mic_available(void *mic) {
-    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
-    if (!h) return 0;
-    pthread_mutex_lock(&h->mu);
-    ps5_mic_drain_locked(h);
-    const int bytes = ps5_mic_ring_available_bytes(&h->ring);
-    pthread_mutex_unlock(&h->mu);
-    return bytes;
-}
-
-int hos_sdl_mic_read(void *mic, void *dst, int bytes) {
-    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
-    if (!h || !dst || bytes <= 0) return 0;
-    pthread_mutex_lock(&h->mu);
-    if (ps5_mic_ring_available_bytes(&h->ring) < bytes)
-        ps5_mic_drain_locked(h);
-    const int got = ps5_mic_ring_pop_bytes(&h->ring, dst, bytes);
-    pthread_mutex_unlock(&h->mu);
-    return got;
-}
-
-void hos_sdl_mic_clear(void *mic) {
-    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
-    if (!h) return;
-    pthread_mutex_lock(&h->mu);
-    if (h->dev && !h->fatal_error) {
-        int16_t discard[512];
-        for (int iter = 0; iter < 16; iter++) {
-            if (ps5_microphone_read(h->dev, discard, 512, 0) <= 0) break;
-        }
-    }
-    ps5_mic_ring_clear(&h->ring);
-    ps5_mic_resampler_init(&h->resampler);
-    pthread_mutex_unlock(&h->mu);
-}
-
-void hos_sdl_mic_close(void *mic) {
-    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
-    if (!h) return;
-    pthread_mutex_lock(&h->mu);
-    ps5_microphone_t *dev = h->dev;
-    h->dev = NULL;
-    pthread_mutex_unlock(&h->mu);
-    if (dev) ps5_microphone_close(dev);
-    pthread_mutex_destroy(&h->mu);
-    free(h);
-}
-
-int hos_sdl_mic_status(void *mic) {
-    struct ps5_mic_handle *h = (struct ps5_mic_handle *)mic;
-    if (!h) return -1;
-    pthread_mutex_lock(&h->mu);
-    ps5_mic_drain_locked(h);
-    const int status = h->fatal_error ? -1 : (h->silent_state ? 0 : 1);
-    pthread_mutex_unlock(&h->mu);
-    return status;
-}
+int hos_sdl_mic_available(void *mic) { return hos_ps5_mic_available(mic); }
+int hos_sdl_mic_read(void *mic, void *dst, int bytes) { return hos_ps5_mic_read(mic, dst, bytes); }
+void hos_sdl_mic_clear(void *mic) { hos_ps5_mic_clear(mic); }
+void hos_sdl_mic_close(void *mic) { hos_ps5_mic_close(mic); }
+/* (host/ps5/win32_ps5.c, the title closing or starting again: the port closed, the capture thread ended; 300 ms at most,
+   nothing when the microphone was never opened) */
+void hos_ps5_mic_end(void) { hos_ps5_mic_shutdown(); }
 
 /* ---- the controller: player 0's DualSense, as SDL3 numbers a gamepad's buttons and axes ---- */
 static struct pad pad_now;
@@ -359,10 +317,18 @@ int hos_sdl_pads_list(int32_t *ids, int *opens, int max) {
     ids[0] = 1, opens[0] = 0;
     return 1;
 }
-void *hos_sdl_pad_open(int what) { (void)what; return &pad_token; }
+static int pad_sensors;   /* the motion sensors pad_sdl.c asked on: 1 << HOS_SDL_SENSOR_ACCEL | 1 << HOS_SDL_SENSOR_GYRO */
+void *hos_sdl_pad_open(int what) {
+    (void)what;
+    pad_sensors = 0;   /* (pad_sdl.c asks for the motion sensors afresh after each open) */
+    return &pad_token;
+}
 void hos_sdl_pad_close(void *pad) { (void)pad; }
 int hos_sdl_pad_connected(void *pad) { (void)pad; return (pad_players() & 1) != 0; }
-void hos_sdl_pads_update(void) { pad_poll(&pad_now); }
+void hos_sdl_pads_update(void) {
+    pad_poll(&pad_now);
+    __atomic_store_n(&mic_pad_there, (pad_players() & 1) != 0, __ATOMIC_RELAXED);   /* (the microphone's list) */
+}
 int hos_sdl_pad_button(void *pad, int button) {
     (void)pad;
     /* SOUTH EAST WEST NORTH BACK GUIDE START LSTICK RSTICK LSHOULDER RSHOULDER UP DOWN LEFT RIGHT: the touch pad's click
@@ -387,10 +353,54 @@ void hos_sdl_pad_rumble(void *pad, uint16_t low, uint16_t high, uint32_t ms) {
 int hos_sdl_pad_type(void *pad) { (void)pad; return 0; }
 int hos_sdl_pad_has_effect(void) { return 0; }
 int hos_sdl_pad_effect(void *pad, const void *data, int size) { (void)pad, (void)data, (void)size; return 0; }
-/* shortcut: no motion yet (scePadReadState's sensors); the game sees a pad lying still */
-int hos_sdl_pad_has_sensor(void *pad, int type) { (void)pad, (void)type; return 0; }
-int hos_sdl_pad_sensor_enable(void *pad, int type, int on) { (void)pad, (void)type, (void)on; return 0; }
-int hos_sdl_pad_sensor(void *pad, int type, float *data, int n) { (void)pad, (void)type, (void)data, (void)n; return 0; }
+/* The DualSense's motion sensors to the motion controls (host/pad_sdl.c, host/hos_motion.h): the game's gyro aiming, as on
+   a PC with a DualSense through SDL. platform.c turns them on (pad_motion) and reads them with each sample (acceleration in
+   G, angular velocity in rad/s); they are taken here as SDL's axes (+X right, +Y out of the face buttons, +Z toward the
+   player) and units (m/s^2, rad/s), as SavageWind's and EdGlantine's PS5 ports take them. The Motion controls row and its
+   sensitivity and invert rows apply as on a PC. HOS_PS5_GYRO=0: no sensor reported, as before (a pad lying still).
+   The "ps5: pad: motion:" lines (3 s and 20 s after the sensors come on) check the axes: a pad lying face up on a table
+   reads about (0, +1, 0) G when they are SDL's. */
+static double pad_motion_since;   /* when the sensors came on (now_seconds) */
+static int pad_motion_said;       /* the axes' check lines given */
+static int gyro_allowed(void) {
+    static int allowed = -1;
+    if (allowed < 0) {
+        const char *e = getenv("HOS_PS5_GYRO");
+        allowed = !(e && e[0] == '0');
+        if (!allowed) hos_log("ps5: pad: motion sensors not reported (HOS_PS5_GYRO=0)");
+    }
+    return allowed;
+}
+static int sensor_type(int type) { return type == HOS_SDL_SENSOR_ACCEL || type == HOS_SDL_SENSOR_GYRO; }
+int hos_sdl_pad_has_sensor(void *pad, int type) {
+    (void)pad;
+    return sensor_type(type) && gyro_allowed() && (pad_players() & 1) != 0;
+}
+int hos_sdl_pad_sensor_enable(void *pad, int type, int on) {
+    (void)pad;
+    if (!sensor_type(type) || !gyro_allowed()) return 0;
+    const int want = on ? pad_sensors | 1 << type : pad_sensors & ~(1 << type);
+    const int was_on = pad_sensors != 0;
+    if (!pad_motion(want != 0)) return 0;   /* (one switch for both sensors; pad_motion does nothing twice) */
+    if (want && !was_on) pad_motion_since = now_seconds(), pad_motion_said = 0;
+    pad_sensors = want;
+    return 1;
+}
+int hos_sdl_pad_sensor(void *pad, int type, float *data, int n) {
+    (void)pad;
+    if (!data || n < 3 || !sensor_type(type) || !(pad_sensors & 1 << type) || !(pad_players() & 1)) return 0;
+    const float *const v = type == HOS_SDL_SENSOR_ACCEL ? pad_now.accel : pad_now.gyro;
+    const float scale = type == HOS_SDL_SENSOR_ACCEL ? 9.80665f : 1.0f;   /* (G to SDL's m/s^2; rad/s as SDL has them) */
+    for (int i = 0; i < 3; i++) data[i] = v[i] * scale;
+    if (type == HOS_SDL_SENSOR_GYRO && pad_motion_said < 2 &&
+        now_seconds() - pad_motion_since > (pad_motion_said ? 20.0 : 3.0)) {
+        pad_motion_said++;
+        hos_log("ps5: pad: motion: accel (%+.3f, %+.3f, %+.3f) G, gyro (%+.4f, %+.4f, %+.4f) rad/s (lying face up on a table "
+                "the accel reads about (0, +1, 0) when the axes are SDL's)", pad_now.accel[0], pad_now.accel[1],
+                pad_now.accel[2], pad_now.gyro[0], pad_now.gyro[1], pad_now.gyro[2]);
+    }
+    return 1;
+}
 
 /* ---- (longshot) what hos_sdl.h has gained since the port was written: nothing of it is on the console ---- */
 int hos_sdl_hint_override(const char *name, const char *value) { (void)name, (void)value; return 0; }

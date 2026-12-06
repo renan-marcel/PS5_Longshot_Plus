@@ -1,4 +1,5 @@
-"""Game-free: the PS5's Texture size and Memory margin rows (Graphics tab, gpu/vk/vk_menu.cpp), read from the sources.
+"""Game-free: the PS5's Texture size and Memory margin rows (Graphics tab, the module gpu/vk/menu/ps5_memory.cpp), read
+from the sources.
 
 - both rows are on the Graphics tab, shown on the PS5 only, off the Quality preset, saved as texture_size= and
   memory_margin= (their names), not restart rows;
@@ -20,16 +21,19 @@ def need(cond, what):
 
 
 def main():
-    menu = (ROOT / "gpu/vk/vk_menu.cpp").read_text(encoding="utf-8")
-    need('{TAB_GRAPHICS, "Texture size", &opts.ps5_textures, 0, 2, 1, tx_ps5_textures,' in menu, "the Texture size row")
-    need('{TAB_GRAPHICS, "Memory margin", &opts.ps5_memory, 0, 2, 1, tx_ps5_memory,' in menu, "the Memory margin row")
-    for name in ("Texture size", "Memory margin"):
-        row = menu[menu.index('{TAB_GRAPHICS, "%s"' % name):]
-        row = row[:row.index("},") + 2]
-        need(row.endswith("nullptr, false, true},"), "%s: not a restart row, off the preset" % name)
-    shown = menu[menu.index("bool row_shown(int i) {"):]
+    module = (ROOT / "gpu/vk/menu/ps5_memory.cpp").read_text(encoding="utf-8")
+    need('menu::tab("graphics")' in module, "the rows are not on the Graphics tab")
+    for key, name, value in (("texture_size", "Texture size", "ps5_textures"), ("memory_margin", "Memory margin", "ps5_memory")):
+        at = module.index('.key = "%s"' % key)
+        end = module.find(".key = ", at + 1)
+        row = module[at:end if end > 0 else len(module)]
+        need('.label = "%s"' % name in row and ".value = &opts.%s," % value in row and ".lo = 0, .hi = 2," in row,
+             "the %s row" % name)
+        need(".preset_exempt = true" in row and ".restart" not in row, "%s: not a restart row, off the preset" % name)
+        need(".shown = on_ps5" in row, "%s: PS5 only" % name)
+    shown = module[module.index("bool on_ps5() {"):]
     shown = shown[:shown.index("\n}\n")]
-    need("#ifdef __PROSPERO__" in shown and "v != &opts.ps5_textures && v != &opts.ps5_memory;" in shown, "PS5 only")
+    need("#ifdef __PROSPERO__" in shown and "return true;" in shown and "return false;" in shown, "PS5 only")
     header = (ROOT / "gpu/vk/vk_menu.h").read_text(encoding="utf-8")
     need("int ps5_textures = 0;" in header and "int ps5_memory = 0;" in header, "Auto and Standard by default")
     tex = (ROOT / "gpu/vk/vk_texture.cpp").read_text(encoding="utf-8")

@@ -1,11 +1,12 @@
-"""Game-free: the Insert menu's Amiibo tab (gpu/vk/vk_menu.cpp, the virtual amiibo reader of host/amiibo_core.c).
+"""Game-free: the Insert menu's Amiibo tab (its rows: the module gpu/vk/menu/amiibo.cpp; its catalogue, logic and card:
+gpu/vk/vk_menu.cpp; the virtual amiibo reader of host/amiibo_core.c).
 
-Read from the source: the tab between Controls and Debug (TAB_AMIIBO 4, TAB_DEBUG 5, TAB_MODS 6, TAB_COUNT 7, the titles in order),
-its rows with their defaults (vk_menu.h), save() writing the figure by its ID (amiibo_figure_id=, not the Figure row's place)
-and menu_init reading it back, the card's status lines.
+Read from the source: the tab after Controls (TAB_AMIIBO 4, TAB_MODS 5, TAB_DEBUG 6, TAB_COUNT 7, the titles in order), its
+rows and keys in the module with their defaults (vk_menu.h), the Figure row not saved by its place (unsaved) and save()
+writing the figure by its ID (amiibo_figure_id=) and menu_init reading it back, the card's status lines.
 
-Then the tab's catalogue and its logic, cut out of vk_menu.cpp (srccut) with the Options and Row of the source and the
-amiibo rows of the table, compiled against a stand-in host and run on a small catalogue written here (amiibo.idx, no
+Then the tab's catalogue and its logic, cut out of vk_menu.cpp (srccut) with the Options of the source and stand-ins for
+the Series and Figure rows, compiled against a stand-in host and run on a small catalogue written here (amiibo.idx, no
 pictures): the start sends the switches (amiibo_config) and the saved figure found by its ID (amiibo_select); a change of
 Amiibo emulation, Random tag ID or Touch when the game asks calls amiibo_config, a change of Figure or Surprise me calls
 amiibo_select and saves the new ID; another Series puts Figure on its first figure; Touch / Remove touches unless the
@@ -30,9 +31,10 @@ from srccut import between, block  # noqa: E402
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 ROOT = Path(__file__).resolve().parents[1]
 
-ROWS = [("Amiibo emulation", "&opts.amiibo_on"), ("Series", "&opts.amiibo_series"), ("Figure", "&opts.amiibo_figure"),
-        ("Surprise me", "nullptr"), ("Random tag ID", "&opts.amiibo_random"),
-        ("Touch when the game asks", "&opts.amiibo_auto"), ("Touch / Remove", "nullptr")]
+ROWS = [("amiibo_emulation", "Amiibo emulation", "&opts.amiibo_on"), ("series", "Series", "&opts.amiibo_series"),
+        ("figure", "Figure", "&opts.amiibo_figure"), ("surprise_me", "Surprise me", None),
+        ("random_tag_id", "Random tag ID", "&opts.amiibo_random"),
+        ("touch_when_the_game_asks", "Touch when the game asks", "&opts.amiibo_auto"), ("touch_remove", "Touch / Remove", None)]
 DEFAULTS = {"amiibo_on": 1, "amiibo_series": 0, "amiibo_figure": -1, "amiibo_random": 1, "amiibo_auto": 1}
 STATUS = {"-1": "Not looking for amiibo", "0": "Not looking for amiibo", "1": "The game is looking: touch to use",
           "2": "On the reader", "3": "Removed", "4": "Read"}
@@ -81,8 +83,7 @@ DRIVER = r'''
 namespace mkwvk {
 /* OPTIONS */
 Options opts;
-/* TABS */
-/* ROW */
+struct Row { int* value; int lo, hi; const char* name; };   // (the Series and Figure rows: what amiibo_rows_sync sets)
 std::string folder;
 std::string game_folder_path() { return folder; }
 const char* tx_onoff(int v) { return v ? "On" : "Off"; }
@@ -107,10 +108,10 @@ const Host* host = &full;
 void save() { saves++; }
 std::atomic<bool> open_now{false};
 /* CATALOGUE */
-Row rows[] = {
-/* ROWS */
-};
+std::vector<Row> rows = {{&opts.amiibo_series, 0, 0, "Series"}, {&opts.amiibo_figure, -1, -1, "Figure"}};
+namespace {
 /* LOGIC */
+/* ROWS' CALLS */
 /* STATUS LINE */
 Row& row(const char* name) {
     for (Row& r : rows) if (!strcmp(r.name, name)) return r;
@@ -129,6 +130,7 @@ void start(int series, const char* id) {
     amiibo_restore();
     amiibo_tick();
 }
+}  // namespace
 }  // namespace mkwvk
 using namespace mkwvk;
 int main(int, char** argv) {
@@ -172,7 +174,7 @@ int main(int, char** argv) {
     opts.amiibo_series = 0, amiibo_tick();
     for (int i = 0; i < 40; i++) {
         const int was = opts.amiibo_figure, sel = selects, sv = saves;
-        CHECK(amiibo_press(row("Surprise me")));
+        menu_amiibo_surprise();
         CHECK(opts.amiibo_figure >= 0 && opts.amiibo_figure < 4 && opts.amiibo_figure != was);
         CHECK(selects == sel + 1 && saves == sv + 1);
         CHECK(selected_id == amiibo::id_hex(amiibo_figs[opts.amiibo_figure].id));
@@ -183,10 +185,10 @@ int main(int, char** argv) {
     for (int i = 0; i < 8; i++) {
         status = states[i];
         const int n = touches;
-        CHECK(amiibo_press(row("Touch / Remove")));
+        CHECK(!strcmp(menu_amiibo_touch_text(), want[i] ? "Touch" : "Remove"));
+        menu_amiibo_touch();
         CHECK(touches == n + 1 && touched == want[i]);
     }
-    CHECK(!amiibo_press(row("Figure")));   // (a row with a value: not an action)
 
     // the card's status line: the reader's state, or that emulation is off
     opts.amiibo_on = 1;
@@ -245,7 +247,8 @@ int main(int, char** argv) {
     host = &old;
     const int c0 = configs, s0 = selects, t0 = touches;
     opts.amiibo_on = 1, opts.amiibo_figure = 2, amiibo_tick();
-    CHECK(amiibo_press(row("Touch / Remove")) && amiibo_press(row("Surprise me")));
+    menu_amiibo_touch();
+    menu_amiibo_surprise();
     CHECK(configs == c0 && selects == s0 && touches == t0);
     std::puts("ok");
     return 0;
@@ -264,19 +267,28 @@ def main():
 
     # the tab strip
     tabs = between(menu, "enum MenuTab {", "};")
-    for name, value in (("TAB_CONTROLS", 3), ("TAB_AMIIBO", 4), ("TAB_DEBUG", 5), ("TAB_MODS", 6), ("TAB_COUNT", 7)):
+    for name, value in (("TAB_CONTROLS", 3), ("TAB_AMIIBO", 4), ("TAB_MODS", 5), ("TAB_DEBUG", 6), ("TAB_COUNT", 7)):
         need(re.search(r"\b%s = %d\b" % (name, value), tabs), "MenuTab: %s is not %d" % (name, value))
     titles = re.search(r"tab_titles\[TAB_COUNT\] = \{([^}]*)\}", menu)
-    need(titles and re.findall(r'"([^"]*)"', titles.group(1)) == ["Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Debug", "Mods"],
-         "the tab titles are not Graphics, Audio, Gameplay, Controls, Amiibo, Debug, Mods")
-    bridge = re.search(r"static const char\* const tabs\[\] = \{([^}]*)\}", menu)
-    need(bridge and re.findall(r'"([^"]*)"', bridge.group(1))[4:7] == ["amiibo", "debug", "mods"], "the control bridge's tab names")
+    need(titles and re.findall(r'"([^"]*)"', titles.group(1)) == ["Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Mods", "Debug"],
+         "the tab titles are not Graphics, Audio, Gameplay, Controls, Amiibo, Mods, Debug")
+    ids = re.search(r"kTabIds\[TAB_PAGE \+ 1\] = \{([^}]*)\}", menu)
+    need(ids and re.findall(r'"([^"]*)"', ids.group(1))[4] == "amiibo", "the Amiibo tab's id (kTabIds) is not amiibo")
 
-    # the rows, in order, and their defaults
-    table = between(menu, "// (longshot) Amiibo: the host's virtual amiibo reader", "    // Debug: the tools' switch")
-    found = re.findall(r'\{TAB_AMIIBO, "([^"]+)", ([^,]+),', table)
-    need(found == ROWS, "the Amiibo tab's rows: %r" % (found,))
-    need(len(re.findall(r"\{TAB_AMIIBO,", menu)) == len(ROWS), "Amiibo rows outside the tab's block")
+    # the rows, in order, in the module, with their keys (the options file's lines) and defaults
+    module = (src / "gpu/vk/menu/amiibo.cpp").read_text(encoding="utf-8")
+    need('menu::tab("amiibo")' in module, "menu/amiibo.cpp does not put its rows on the Amiibo tab")
+    found = re.findall(r'\.key = "([^"]+)",\s*\.label = "([^"]+)",', module)
+    need(found == [(k, label) for k, label, _ in ROWS], "the Amiibo tab's rows: %r" % (found,))
+    for key, label, value in ROWS:
+        body = module[module.index('.key = "%s"' % key) + 1:]
+        body = body[:body.find(".key = ") if ".key = " in body else len(body)]   # (to the next row)
+        if value:
+            need(".value = %s," % value in body, "the row %s is not %s" % (label, value))
+        else:
+            need(".on_activate = MENU_HOOK(menu_amiibo_" in body, "the row %s is not an action" % label)
+    figure = module[module.index('.key = "figure"'):]
+    need(".unsaved = true" in figure[1:figure.index(".key = ", 1)], "the Figure row is saved by its place (it is saved by its ID)")
     for member, value in DEFAULTS.items():
         need(re.search(r"\bint %s = %d;" % (member, value), header), "vk_menu.h: %s is not %d by default" % (member, value))
     need("char amiibo_id[17]" in header, "vk_menu.h: no amiibo_id")
@@ -285,26 +297,27 @@ def main():
     save = block(menu, "void save() {")
     need('fprintf(f, "amiibo_figure_id=%s\\n", opts.amiibo_id)' in save, "save() does not write amiibo_figure_id=")
     need('key == "amiibo_figure_id"' in save, "save() keeps an old amiibo_figure_id= line as another's")
-    need("r.value != &opts.amiibo_figure" in save, "save() writes the Figure row's place")
     init = block(menu, "void menu_init() {")
     need('!strcmp(line, "amiibo_figure_id")' in init, "menu_init does not read amiibo_figure_id=")
-    need("r.value == &opts.amiibo_figure" in init, "menu_init reads a figure= place")
     need(init.find("amiibo_rows_sync();") < init.find('if (FILE* f = fopen(ini_path().c_str(), "r"))'),
          "the Series row's range is not set before the file is read")
-    need(re.search(r"amiibo_restore\(\);\s*(//[^\n]*)?\n\s*amiibo_tick\(\);\s*\n\}$", init), "menu_init does not end by restoring and telling the host")
-    logic = between(menu, "// ---- (longshot) the Amiibo tab: what its rows say", "// ---- (longshot) the rows that are text fields")
+    need(re.search(r"amiibo_restore\(\);\s*(//[^\n]*)?\n\s*amiibo_tick\(\);", init), "menu_init does not restore the figure and tell the host")
+    logic = between(menu, "// ---- (longshot) the Amiibo tab: what its rows say", "} // namespace\n// (longshot) the Amiibo tab's rows")
     need("amiibo::find(amiibo_figs, opts.amiibo_id)" in logic, "the saved figure is not found by its ID")
+    calls = between(menu, "// (longshot) the Amiibo tab's rows (menu/amiibo.cpp)", "namespace {\n")
     tick = block(menu, "void menu_tick() {")
-    need("amiibo_tick();" in tick and "press[7] && amiibo_press(r)" in tick, "menu_tick does not tick the tab or press its actions")
-    need(tick.find("press[7] && amiibo_press(r)") < tick.find("press[7] && !r.value && can_bind()"),
-         "Surprise me and Touch / Remove would open the Controls page")
+    need("amiibo_tick();" in tick, "menu_tick does not tick the tab")
+    decl = (src / "gpu/vk/menu_module.h").read_text(encoding="utf-8")
+    for fn in ("menu_amiibo_series_text", "menu_amiibo_figure_text", "menu_amiibo_surprise", "menu_amiibo_touch_text",
+               "menu_amiibo_touch"):
+        need(fn + "(" in decl and fn + "(" in calls, "%s is not declared for the modules and defined by the menu" % fn)
 
     # the card
     card = between(menu, "// ---- (longshot) the Amiibo tab's figure card", "void draw_options(ui::Ctx& c) {")
     for st, line in STATUS.items():
         need('"%s"' % line in card, "the card has no status line %r" % line)
     need('"Amiibo emulation is off"' in card, "the card's status line with emulation off")
-    need('"No amiibo catalogue: build again with Download amiibo ticked."' in card, "the card's no-catalogue line")
+    need('"No amiibo catalogue: build again with Download amiibo ticked."' in menu, "the card's no-catalogue line")
     need("ui::picture_make(" in card and "ui::picture_drop(" in card, "the picture's texture is not made and let go")
     need("ui::kAccent" in card and "ui::kDim" in card, "the card's glow or silhouette")
     draw = block(menu, "void draw_options(ui::Ctx& c) {")
@@ -316,11 +329,9 @@ def main():
     # the logic, compiled and run
     code = DRIVER
     code = code.replace("/* OPTIONS */", between(header, "struct Options {", "\nextern Options opts;"))
-    code = code.replace("/* TABS */", between(menu, "enum MenuTab {", "\n};") + "\n};")
-    code = code.replace("/* ROW */", between(menu, "struct Row {", "\n};") + "\n};")
-    code = code.replace("/* CATALOGUE */", between(menu, "// ---- (longshot) the Amiibo tab's catalogue", "const char* const kFpsDevLineHelp"))
-    code = code.replace("/* ROWS */", table)
+    code = code.replace("/* CATALOGUE */", between(menu, "// ---- (longshot) the Amiibo tab's catalogue", "\n// (#1633)"))
     code = code.replace("/* LOGIC */", logic)
+    code = code.replace("/* ROWS' CALLS */", "}  // namespace\n" + calls + "namespace {\n")
     code = code.replace("/* STATUS LINE */", block(menu, "const char* amiibo_status_line(int st) {"))
     with tempfile.TemporaryDirectory(prefix="amiibo-menu-") as tmp:
         tmp = Path(tmp)
