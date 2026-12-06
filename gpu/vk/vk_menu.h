@@ -119,6 +119,9 @@ struct Options {
                             // 2 Performance (more for textures and the renderer); applies at once (ps5_memory_delta)
     int shader_probe = 0;      // (longshot) the shader probe, for those working on the game: off by default; on, what watched
                                // dispatches are given goes to logs/crash_trace.txt (gpu/vk/vk_draw.cpp probe_wanted; RX_VK_PROBE_PROG)
+    int gpu_freeze_skip = 1;   // (longshot) GPU freeze shader: on by default (options_version 8); on, the shader a GPU freeze
+                               // stopped on is left out from then on and kept in the ini's gpu_skip=, at the freeze
+                               // (rx_vk_gpu_freeze_caught), before a lost device ends the game, and at the next start (gpu_skip.h)
     int astc_rgba8 = 0;   // (longshot) big ASTC textures kept as decoded RGBA8, not re-encoded to BC3 (gpu/vk/vk_texture.cpp bc_ready;
                           // RX_VK_ASTC_RGBA8 over it): the AMD texture workaround. Read once, at the start
     int intel_compiles = 0;   // (longshot) Intel's shader compiler on Windows: 0 Auto (side by side where it was measured,

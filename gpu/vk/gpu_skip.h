@@ -49,10 +49,14 @@ inline const std::vector<uint64_t>& from_build() {
 }
 /// (the Skipped shaders row's Enter: the builder's list drawn again too, for this run)
 inline std::atomic<bool> build_off{false};
+/// All 64 bits, and nothing else: only the program a freeze named is left out. (Crash traces before bit 63 was kept wrote
+/// keys without it; such a key is not widened to the program with bit 63 set, which may be one every frame needs: a PS5
+/// whose lists named three such keys went black, the game running under it)
+inline bool key_matches(uint64_t listed, uint64_t live) { return listed == live; }
 inline bool from_build_has(uint64_t key) {
     if (build_off.load(std::memory_order_relaxed)) return false;
     for (const uint64_t k : from_build())
-        if (k == key) return true;
+        if (key_matches(k, key)) return true;
     return false;
 }
 
@@ -60,7 +64,7 @@ inline bool from_build_has(uint64_t key) {
 inline bool mine_has(uint64_t key) {
     const int n = count.load(std::memory_order_acquire);
     for (int i = 0; i < n; i++)
-        if (keys[i].load(std::memory_order_relaxed) == key) return true;
+        if (key_matches(keys[i].load(std::memory_order_relaxed), key)) return true;
     return false;
 }
 
@@ -75,6 +79,51 @@ inline bool add(uint64_t key) {
     keys[n].store(key, std::memory_order_relaxed);
     count.store(n + 1, std::memory_order_release);
     return true;
+}
+
+/// (the GPU freeze shader row On, vk_menu.cpp) the program a freeze stopped on, left out from now on: false when it is
+/// none, left out already (the player's or the builder's) or the list is full. A shader that stops the GPU throws nothing
+/// the CPU can catch, and the GPU cannot end one shader: the catch is where the stop is seen (the PS5 watchdog's freeze,
+/// rx_vk_gpu_freeze_caught; a lost device or the hang watch ending the game, rx_vk_gpu_lost_caught) and the next start's
+/// last freeze. Its translation failing is caught apart (vk_shader.cpp: the program failed, its draws left out)
+inline bool skip_freeze(uint64_t key) { return key && !contains(key) && add(key); }
+
+/// The frame (present count) each program was first drawn or dispatched at this run, by key (vk_draw.cpp draw, dispatch: once a
+/// variant). A freeze leaves out only a program new to the run: one drawn for long before without stopping the GPU is more
+/// likely one much of the picture needs (the last program drawn when the GPU stopped, not the one that stopped it). On a PS5,
+/// Kokiri Forest: graphics b7914ae65792d0c8, drawn every frame for 21 min, was the last drawn at a freeze; left out, the
+/// screen went black at every start after. A fixed table of atomics, written once a key, no lock
+constexpr int kSeen = 8192;
+inline std::atomic<uint64_t> seen_key[kSeen];
+inline std::atomic<int64_t> seen_at[kSeen];   // (the frame + 1; 0: not written yet)
+/// The frames a program stays new for after its first draw (about 10 to 20 s)
+constexpr int64_t kNewFrames = 600;
+inline void note_drawn(uint64_t key, int64_t frame) {
+    if (!key) return;
+    for (uint32_t i = (uint32_t)(key ^ (key >> 31)) & (kSeen - 1), n = 0; n < 64; n++, i = (i + 1) & (kSeen - 1)) {
+        uint64_t k = seen_key[i].load(std::memory_order_acquire);
+        if (!k && seen_key[i].compare_exchange_strong(k, key, std::memory_order_acq_rel)) {
+            seen_at[i].store(frame + 1, std::memory_order_release);
+            return;
+        }
+        if (k == key) return;   // (the first draw's frame stays)
+    }
+}
+/// The frame the program was first drawn at, -1 when not known (not noted yet, or the table full)
+inline int64_t drawn_since(uint64_t key) {
+    if (!key) return -1;
+    for (uint32_t i = (uint32_t)(key ^ (key >> 31)) & (kSeen - 1), n = 0; n < 64; n++, i = (i + 1) & (kSeen - 1)) {
+        const uint64_t k = seen_key[i].load(std::memory_order_acquire);
+        if (!k) return -1;
+        if (k == key) return seen_at[i].load(std::memory_order_acquire) - 1;
+    }
+    return -1;
+}
+/// A freeze at frame now may leave the program out: first drawn at most kNewFrames before. Not known: no (a black screen is
+/// worse than a freeze the player can see)
+inline bool new_to_run(uint64_t key, int64_t now) {
+    const int64_t since = drawn_since(key);
+    return since >= 0 && now - since <= kNewFrames;
 }
 
 /// The player's own list emptied (a draw already reading the old count may still leave one out: harmless)

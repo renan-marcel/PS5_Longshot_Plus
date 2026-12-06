@@ -70,6 +70,7 @@ struct Program {
     // dispatch queues compute_optimize. Not before: a first start makes every kept compute program's, most never dispatched
     std::atomic<bool> optimize_owed{false};
     mutable std::atomic<bool> dispatched{false};   // (longshot) noted in longshot_computes.bin (vk_draw.cpp compute_note)
+    mutable std::atomic<bool> seen_noted{false};   // (longshot) its first draw's frame noted (gpu_skip.h note_drawn)
     bool push = false;             // its set is pushed (VK_KHR_push_descriptor)
     VkShaderStageFlags push_stages = 0;
     bool uses_render_area = false;
