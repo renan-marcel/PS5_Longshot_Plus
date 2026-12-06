@@ -302,12 +302,66 @@ int hos_ps5_unit_backed(uintptr_t addr);
    memory kept for the next commits; the parts of units only partly inside read as zero. Without it every scene the game
    loaded added memory it never returned: 7.1 GB of guest pages when Link's house loaded, and the next page found none.
    Pages a GPU import holds never come here (host/hos_mem.c keeps and zeroes those). */
+_Thread_local const char *hos_ps5_decommit_why;
+/* (longshot) HOS_PS5_DECOMMIT_WATCH=1: each give-back of whole units is asked of the renderer first (rx_guest_discard with no
+   run handed back: the bytes a GPU import, or a pool of the game's the GPU reads, still holds in it), and a give-back of
+   memory the GPU may still read goes into logs/decommit_watch.txt with its caller: unmapped under the GPU, a page the GPU
+   reads faults, which stops it. =2: such units are zeroed and kept instead, as host/hos_mem.c does with what an import holds.
+   The heap's give-back asks inside rx_guest_discard already, its locks held: not again (rx_guest_discard_active) */
+void hos_ps5_logfile(const char *name, const char *line);   /* (host/ps5/ps5_logfile.c) */
+int rx_guest_discard_active(void);
+int64_t rx_guest_discard(uint64_t lo, uint64_t hi, void (*free_run)(void *ctx, uint64_t run_lo, uint64_t run_hi), void *ctx);
+static int decommit_watch_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("HOS_PS5_DECOMMIT_WATCH");
+        mode = e && *e >= '1' && *e <= '2' ? *e - '0' : 0;
+    }
+    return mode;
+}
+static int decommit_watched(uintptr_t ulo, uintptr_t uhi) {   /* (1: keep the units, zeroed) */
+    const char *why = hos_ps5_decommit_why ? hos_ps5_decommit_why : "unnamed";
+    hos_ps5_decommit_why = NULL;
+    const int mode = decommit_watch_mode();
+    if (!mode || rx_guest_discard_active()) return 0;
+    static uint64_t asked, held_n, held_bytes;
+    const int64_t held = rx_guest_discard(ulo, uhi, NULL, NULL);
+    const uint64_t n = __atomic_add_fetch(&asked, 1, __ATOMIC_RELAXED);
+    if (held > 0) {
+        const uint64_t k = __atomic_add_fetch(&held_n, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&held_bytes, (uint64_t)held, __ATOMIC_RELAXED);
+        if (k <= 4000) {
+            char line[256];
+            snprintf(line, sizeof line, "t=%.1f %s: %#llx+%#llx, %lld KB of it a GPU import or pool holds%s", now_ms() / 1000.0,
+                     why, (unsigned long long)ulo, (unsigned long long)(uhi - ulo), (long long)(held >> 10),
+                     mode == 2 ? ": kept, zeroed" : ": given back");
+            hos_ps5_logfile("decommit_watch.txt", line);
+        }
+    }
+    if (n % 2000 == 0) {
+        char line[160];
+        snprintf(line, sizeof line, "t=%.1f %llu give-backs asked, %llu of them held by the GPU (%llu MB)", now_ms() / 1000.0,
+                 (unsigned long long)n, (unsigned long long)__atomic_load_n(&held_n, __ATOMIC_RELAXED),
+                 (unsigned long long)(__atomic_load_n(&held_bytes, __ATOMIC_RELAXED) >> 20));
+        hos_ps5_logfile("decommit_watch.txt", line);
+    }
+    if (held <= 0 || mode != 2) return 0;
+    for (uintptr_t at = ulo; at < uhi; at += UNIT)   /* (zeroed where backed: a unit not backed reads as zero already) */
+        if (hos_ps5_unit_backed(at)) memset((void *)at, 0, UNIT);
+    return 1;
+}
 int hos_ps5_decommit(void *addr, size_t size) {
     const uintptr_t lo = (uintptr_t)addr, hi = lo + size;
     if (!size || !window_reserved || !in_window(lo, hi)) return 0;
     const uintptr_t ulo = (lo + UNIT - 1) & ~(uintptr_t)(UNIT - 1), uhi = hi & ~(uintptr_t)(UNIT - 1);
     if (ulo >= uhi) {   /* (no whole unit) */
+        hos_ps5_decommit_why = NULL;
         if (hos_ps5_unit_backed(lo) && hos_ps5_unit_backed(hi - 1)) memset(addr, 0, size);
+        return 1;
+    }
+    if (decommit_watched(ulo, uhi)) {   /* (=2: the GPU may read them: zeroed, the parts of units only partly inside too) */
+        if (lo < ulo && hos_ps5_unit_backed(lo)) memset(addr, 0, ulo - lo);
+        if (uhi < hi && hos_ps5_unit_backed(uhi)) memset((void *)uhi, 0, hi - uhi);
         return 1;
     }
     if (lo < ulo && hos_ps5_unit_backed(lo)) memset(addr, 0, ulo - lo);
@@ -528,7 +582,7 @@ static void *reserve_elsewhere(void *addr, SIZE_T size) {
 void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect) {
     const uintptr_t a = (uintptr_t)addr;
     if (type & MEM_RESET) {   /* (the contents are not wanted: they read as zero after this) */
-        if (in_window(a, a + size)) hos_ps5_decommit(addr, size);
+        if (in_window(a, a + size)) hos_ps5_decommit_why = "VirtualAlloc MEM_RESET", hos_ps5_decommit(addr, size);
         return addr;
     }
     if (a == HOS_PS5_GUEST_LO && size == HOS_PS5_GUEST_HI - HOS_PS5_GUEST_LO && !(type & MEM_COMMIT)) {
@@ -586,7 +640,7 @@ int hos_ps5_commit_now(void *addr, size_t size) {
 BOOL VirtualFree(void *addr, SIZE_T size, DWORD type) {
     const uintptr_t a = (uintptr_t)addr;
     if (in_window(a, a + (size ? size : 1))) {
-        if (type & MEM_DECOMMIT) hos_ps5_decommit(addr, size);
+        if (type & MEM_DECOMMIT) hos_ps5_decommit_why = "VirtualFree MEM_DECOMMIT", hos_ps5_decommit(addr, size);
         return TRUE;
     }
     if (type & MEM_DECOMMIT) return ps5_vrange_decommit(addr, size) == 0;

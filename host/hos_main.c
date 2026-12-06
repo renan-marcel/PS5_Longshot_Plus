@@ -238,6 +238,8 @@ int hos_posix_guest_discard(void *p, size_t n) {
     /* (PS5) given back: whole units unmapped, their memory kept for the next commits (host/ps5/win32_ps5.c). The callers
        keep and zero what a GPU import holds (host/hos_mem.c) */
     int hos_ps5_decommit(void *addr, size_t size);
+    extern _Thread_local const char *hos_ps5_decommit_why;
+    hos_ps5_decommit_why = "guest discard";   /* (HOS_PS5_DECOMMIT_WATCH's name for the caller) */
     hos_ps5_decommit(p, n);
     return 0;
 #else

@@ -308,6 +308,7 @@ def check_watchdog(cxx, tmp):
     internal = (ROOT / "gpu/vk/vk_internal.h").read_text(encoding="utf-8")
     pieces = [block(main, "int64_t steady_ms() {"), "std::atomic<int64_t> last_log_ms{0};\n",
               internal[internal.index("enum LogLevel"):internal.index(";", internal.index("enum LogLevel")) + 1],
+              "void log_line_to_file(const char*) {}\n",
               block(main, "static void vlogf("), block(main, "void logf(const char* fmt, ...) {"), watch]
     exe = compile_run(cxx, "watchdog", WATCH_HEAD + "\n".join(pieces) + WATCH_MAIN, tmp)
     for case, code, need, never in (

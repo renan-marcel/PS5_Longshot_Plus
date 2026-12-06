@@ -42,6 +42,7 @@ int64_t rx_guest_discard(uint64_t lo, uint64_t hi, void (*free_run)(void *ctx, u
 #ifdef __PROSPERO__
 int hos_ps5_unit_backed(uintptr_t addr);
 int hos_ps5_decommit(void *addr, size_t size);
+extern _Thread_local const char *hos_ps5_decommit_why;
 #endif
 
 static int give_back_mode(void) {
@@ -118,7 +119,7 @@ static void free_run(void *ctx, uint64_t lo, uint64_t hi) {   /* (the renderer's
     Runs *r = (Runs *)ctx;
     const uint64_t b = backed_in(lo, hi);
     r->backed += b;
-    if (r->reclaim && b && hos_ps5_decommit(GP(lo), (size_t)(hi - lo))) r->given += b;
+    if (r->reclaim && b && (hos_ps5_decommit_why = "heap give-back", hos_ps5_decommit(GP(lo), (size_t)(hi - lo)))) r->given += b;
 }
 #endif
 
