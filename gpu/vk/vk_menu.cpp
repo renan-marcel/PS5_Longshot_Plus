@@ -53,7 +53,7 @@
 #include "vk_framegen.h"   // (Frame generation by: who makes the frames now, framegen_maker)
 #include "fg_by.h"         // (PS5: the row's two more values)
 #include "vk_bug_report.h"   // (the Gameplay tab's Bug report: what it writes, and how)
-#include "gpu_skip.h"   // (the Debug tab's GPU freeze shader and Skipped shaders rows)
+#include "gpu_skip.h"   // (the Debug tab's GPU freeze shader and its saved list)
 #include "../../host/hos_wide_size.h"   // (the widescreen picture's size, as host/hos_main.c works it out)
 #include "../../host/audio_output_devices.h"
 #include "monitor_choice.h"
@@ -1130,7 +1130,7 @@ void save() {
             // (and the VRAM budget row's, removed: one rule by the card, texture_budget.h and mirror_budget.h)
             mine |= key == "vram_budget";
             mine |= key == "gpu_device_id";   // (the GPU device row's card: written below)
-            mine |= key == "gpu_skip";        // (the Debug tab's skipped shaders: written below)
+            mine |= key == "gpu_skip";        // (the saved list from the GPU freeze watchdog: written below)
             mine |= key == "amiibo_figure_id";   // (the Amiibo tab's figure, by its ID: written below)
             mine |= key == "dlss5_custom";    // (the DLSS 5 Custom set: written below)
             for (const Row& r : rows)
@@ -1318,11 +1318,6 @@ const gpu_skip::Freeze& freeze_suspect() {
     }();
     return f;
 }
-/// (the Skipped shaders row's cell: None, or how many with what Enter does)
-std::string skipped_cell() {
-    const int n = gpu_skip::total();   // (the player's and the builder's)
-    return n ? "Restore " + std::to_string(n) : std::string("None");
-}
 /// (the GPU freeze shader row's line: the shader an earlier run stopped on, and whether it is left out)
 const char* freeze_hint() {
     static std::string said;
@@ -1336,24 +1331,12 @@ const char* freeze_hint() {
             : gpu_skip::contains(f.key) ? ": left out." : ": not left out (a freeze leaves out only a shader new to that run, with this row on).");
     return said.c_str();
 }
-/// (the Skipped shaders row's line: the shaders left out, while there are any)
-const char* skipped_hint() {
-    static std::string said;
-    if (!gpu_skip::total()) return nullptr;
-    said = "Left out: " + gpu_skip::describe() + ".";
-    return said.c_str();
-}
 // (longshot) Set up for a weak laptop (the Debug tab, integrated graphics: row_shown): Minimum's rows and mip trimming, then
 // lighter still. An i3-1115G4's UHD Graphics (2 cores, 4 threads, 16 GB shared) ran Kokiri Forest and the Deku Tree at 3-6 fps
 // with 120-200 ms of GPU time a frame on the game's own dynamic resolution, docked at 2048 x 1152
 } // namespace   // (#1633: asked by the modules too, menu_module.h's "what modules ask the renderer")
 // (longshot) the Debug tab's GPU freeze rows (menu/gpu_freeze.cpp)
 const char* menu_freeze_hint(int variant) { return variant < 0 ? freeze_hint() : nullptr; }
-const char* menu_skipped_hint(int variant) { return variant < 0 ? skipped_hint() : nullptr; }
-std::string menu_skipped_text() { return skipped_cell(); }
-void menu_skipped_restore() {   // (every one drawn again: the builder's too, until the next start)
-    if (gpu_skip::total()) gpu_skip::restore_all(), save();
-}
 bool laptop_applied = false;
 void weak_laptop_apply() {
     apply_preset(1);   // (Minimum: its scaling rows, the handheld profile, its mip trimming on a small or shared GPU)
@@ -4724,7 +4707,7 @@ void menu_init() {
             if (!strcmp(line, "menu_size") && atoi(eq + 1) == 0) menu_auto = true;
             if (!strcmp(line, "auto_for")) auto_for = strtoull(eq + 1, nullptr, 16);
             if (!strcmp(line, "gpu_device_id")) gpu_saved_card.assign(eq + 1, strcspn(eq + 1, " \t\r\n"));   // (menu_set_gpu_count)
-            if (!strcmp(line, "gpu_skip")) gpu_skip::from_text(eq + 1);   // (the Debug tab's skipped shaders, gpu_skip.h)
+            if (!strcmp(line, "gpu_skip")) gpu_skip::from_text(eq + 1);   // (the saved list from the GPU freeze watchdog)
             if (!strcmp(line, "amiibo_figure_id"))   // (the Amiibo tab's figure by its ID: found in the catalogue by amiibo_restore)
                 snprintf(opts.amiibo_id, sizeof opts.amiibo_id, "%.*s", (int)strcspn(eq + 1, " \t\r\n"), eq + 1);
             if (!strcmp(line, "auto_tuned")) auto_tuned = strtoull(eq + 1, nullptr, 16);

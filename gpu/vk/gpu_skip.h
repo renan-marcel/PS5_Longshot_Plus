@@ -6,7 +6,7 @@
 // The suspect is the program the PS5's watchdog named when the GPU last stopped presenting for 2 s (host/ps5/win32_ps5.c
 // memory_floor_watch: the last GPU_FREEZE_2S line in logs/crash_trace.txt, its prog_key and is_compute).
 //
-// The list is read on every draw and dispatch and changed from the menu: a fixed array of atomics, no lock to read.
+// The list is read on every draw and dispatch and updated by the watchdog: a fixed array of atomics, no lock to read.
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -47,14 +47,11 @@ inline const std::vector<uint64_t>& from_build() {
     static const std::vector<uint64_t> list = keys_in(getenv("RX_VK_GPU_SKIP"));
     return list;
 }
-/// (the Skipped shaders row's Enter: the builder's list drawn again too, for this run)
-inline std::atomic<bool> build_off{false};
 /// All 64 bits, and nothing else: only the program a freeze named is left out. (Crash traces before bit 63 was kept wrote
 /// keys without it; such a key is not widened to the program with bit 63 set, which may be one every frame needs: a PS5
 /// whose lists named three such keys went black, the game running under it)
 inline bool key_matches(uint64_t listed, uint64_t live) { return listed == live; }
 inline bool from_build_has(uint64_t key) {
-    if (build_off.load(std::memory_order_relaxed)) return false;
     for (const uint64_t k : from_build())
         if (key_matches(k, key)) return true;
     return false;
@@ -132,26 +129,6 @@ inline void clear() {
     count.store(0, std::memory_order_release);
 }
 
-/// (the Skipped shaders row's Enter) every program drawn again: the player's list emptied and saved so, the builder's
-/// left aside until the next start
-inline void restore_all() {
-    clear();
-    build_off.store(true, std::memory_order_relaxed);
-}
-
-/// How many are left out now: the player's and the builder's
-inline int total() {
-    int n = count.load(std::memory_order_acquire);
-    if (!build_off.load(std::memory_order_relaxed))
-        for (const uint64_t k : from_build()) {
-            bool mine = false;
-            for (int i = 0, m = count.load(std::memory_order_acquire); i < m; i++)
-                mine |= keys[i].load(std::memory_order_relaxed) == k;
-            n += !mine;
-        }
-    return n;
-}
-
 inline std::vector<uint64_t> list() {
     std::vector<uint64_t> out;
     const int n = count.load(std::memory_order_acquire);
@@ -175,27 +152,6 @@ inline std::string to_text() {
 inline void from_text(const char* text) {
     clear();
     for (const uint64_t k : keys_in(text)) add(k);
-}
-
-/// (the Skipped shaders row's line) every key left out now, the builder's marked so: "53fcaee4dc45c6ee (build), ..."
-inline std::string describe() {
-    std::string out;
-    char hex[20];
-    const std::vector<uint64_t> mine = list();
-    const auto put = [&](uint64_t k, const char* tag) {
-        snprintf(hex, sizeof hex, "%016llx", (unsigned long long)k);
-        if (!out.empty()) out += ", ";
-        out += hex;
-        out += tag;
-    };
-    for (const uint64_t k : mine) put(k, "");
-    if (!build_off.load(std::memory_order_relaxed))
-        for (const uint64_t k : from_build()) {
-            bool listed = false;
-            for (const uint64_t m : mine) listed |= m == k;
-            if (!listed) put(k, " (build)");
-        }
-    return out;
 }
 
 /// The program the GPU was running when it last stopped presenting, in a run before this one
