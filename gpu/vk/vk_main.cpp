@@ -116,6 +116,7 @@ void load_device(VkDevice device) {
 
 #ifdef __PROSPERO__
 extern "C" void hos_ps5_restart(const char* why);   // (host/ps5/win32_ps5.c: the title started again in place of this one)
+extern "C" int wsi_videoout_set_hdr10(VkFormat format, uint64_t pixel_format) __attribute__((weak));
 #endif
 namespace mkwvk {
 
@@ -1237,6 +1238,15 @@ bool create_swapchain(uint32_t width, uint32_t height) {
         return false;
     }
     if (!width || !height) return false;
+#ifdef __PROSPERO__
+    // VideoOut advertises HDR10 only after the title supplies the BT.2100 PQ layout matching A2B10G10R10.
+    // An older RADV stays in SDR. After a refusal, toggling Off lets the player try again.
+    static bool hdr10_refused = false;
+    if (!opts.hdr) hdr10_refused = false;
+    const bool offer_hdr10 = opts.hdr && dev.swapchain_colorspace && !hdr10_refused;
+    if (wsi_videoout_set_hdr10)
+        wsi_videoout_set_hdr10(VK_FORMAT_A2B10G10R10_UNORM_PACK32, offer_hdr10 ? UINT64_C(0x8100070422000000) : 0);
+#endif
     uint32_t n = 0;
     result = vkGetPhysicalDeviceSurfaceFormatsKHR(dev.physical, dev.surface, &n, nullptr);
     if (invalidate_lost_surface(result)) return false;
@@ -1281,6 +1291,9 @@ bool create_swapchain(uint32_t width, uint32_t height) {
                               : system_hdr == 0     ? hdr_sdr_os_off
                               : system_hdr == 1     ? hdr_sdr_driver
                                                     : hdr_sdr_unknown;
+#ifdef __PROSPERO__
+            if (hdr10_refused) dev.hdr_sdr_why = hdr_sdr_refused;
+#endif
             if (!display.empty()) display = " (" + display + ")";
         }
         if ((int)dev.hdr_sdr_why != told || display != told_display) {
@@ -1289,7 +1302,7 @@ bool create_swapchain(uint32_t width, uint32_t height) {
                 "", " (no VK_EXT_swapchain_colorspace)", " (HDR is off for this display in Windows' display settings)",
                 (" though Windows has HDR on for this display: the graphics driver offers the game none (a clean reinstall of "
                  "the driver, then a restart: longshot.magicbean.dev/help)"),
-                " (is HDR on in the display settings?)"};
+                " (is HDR on in the display settings?)", " accepted by VideoOut"};
             static_assert(sizeof why / sizeof *why == hdr_sdr_count, "create_swapchain: a line for each HdrSdrWhy");
             if (dev.hdr)
                 logf("vk: HDR: an HDR10 surface (format %d), paper white %d nits, peak %d nits", (int)fmt.format, opts.hdr_white,
@@ -1438,6 +1451,13 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     retire_swapchain();
     if (invalidate_lost_surface(result)) return false;
     if (result != VK_SUCCESS) {
+#ifdef __PROSPERO__
+        if (dev.hdr && !hdr10_refused && result != VK_ERROR_DEVICE_LOST) {
+            hdr10_refused = true;
+            logf("vk: HDR: VideoOut refused the HDR10 swapchain (VkResult %d); retrying in SDR", (int)result);
+            return create_swapchain(width, height);
+        }
+#endif
         logf("vk: vkCreateSwapchainKHR failed (VkResult %d, extent %ux%u, format %d, usage %#x, mode %d, images %u)",
              (int)result, width, height, (int)fmt.format, ci.imageUsage, (int)mode, ci.minImageCount);
         return false;

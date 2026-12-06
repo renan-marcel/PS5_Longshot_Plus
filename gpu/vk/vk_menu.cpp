@@ -165,7 +165,8 @@ const char* hn_hdr(int v, int variant) {
         "The picture stays SDR: HDR is off for this display in Windows' display settings.",
         ("The picture stays SDR: Windows has HDR on, but the graphics driver offers the game no HDR output. Reinstall the "
          "driver with a clean install, then restart the PC (longshot.magicbean.dev/help)."),
-        "The picture stays SDR: the display offers no HDR output. Is HDR on in the display settings?"};
+        "The picture stays SDR: the display offers no HDR output. Is HDR on in the display settings?",
+        "The picture stays SDR: PS5 VideoOut refused HDR10. Turn HDR off, then on to retry."};
     const int reasons = hdr_sdr_count - 1;   // (every HdrSdrWhy but hdr_sdr_none)
     static_assert(sizeof t / sizeof *t == hdr_sdr_count - 1, "hn_hdr: a line for each HdrSdrWhy but hdr_sdr_none");
     if (variant >= 0) return variant < reasons ? t[variant] : nullptr;

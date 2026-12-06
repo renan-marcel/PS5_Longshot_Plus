@@ -18,7 +18,7 @@
 # is the builder's now (ps5/builder/pipeline.py), on the player's PC.
 set -euo pipefail
 
-MESA_REV=0f86253f674c425052948eb3cb116c81e646a734
+MESA_REV=1c38fdd3df432de57b0f8874c2209edc4eac7d08
 MESA_REPO=https://github.com/renan-marcel/PS5_Mesa.git
 SDK_REV=27d76d74f3c83b65092b4d2ed3b2374a95af5c3b
 SDK_REPO=https://github.com/renan-marcel/PS5_PayloadSDK.git

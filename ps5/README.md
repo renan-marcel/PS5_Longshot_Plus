@@ -49,20 +49,24 @@ Remotes on the working clone: `origin` (this repository), `upstream` (Longshot o
 
 ## Vulkan driver
 
-[PS5_Vulkan](https://github.com/mihawk-99/PS5_Vulkan) is a submodule at `ps5/deps/PS5_Vulkan`, pinned at
-`7f492b4c` (its `main` on 2026-11-15, and the revision PS5_Hookshot beta.2 built against).
+[PS5_Vulkan](https://github.com/renan-marcel/PS5_Vulkan) is a submodule at `ps5/deps/PS5_Vulkan`, pinned at
+`3929c452`.
 
 ```
 git submodule update --init ps5/deps/PS5_Vulkan
 ```
 
-PS5_Vulkan builds RADV from PS5_Mesa and needs the payload SDK. PS5_Hookshot beta.2 pinned these beside it:
+The kit builds RADV from PS5_Mesa and uses the following payload SDK and frame generation revisions:
 
 | Project | Revision |
 |---|---|
-| PS5_Mesa ([renan-marcel/PS5_Mesa](https://github.com/renan-marcel/PS5_Mesa)) | `0f86253f674c425052948eb3cb116c81e646a734` |
-| PS5_PayloadSDK ([renan-marcel/PS5_PayloadSDK](https://github.com/renan-marcel/PS5_PayloadSDK)) | `88d6e41ec7ee7e76d871ff14cd78b5cc4c8e5989` |
+| PS5_Mesa ([renan-marcel/PS5_Mesa](https://github.com/renan-marcel/PS5_Mesa)) | `1c38fdd3df432de57b0f8874c2209edc4eac7d08` |
+| PS5_PayloadSDK ([renan-marcel/PS5_PayloadSDK](https://github.com/renan-marcel/PS5_PayloadSDK)) | `27d76d74f3c83b65092b4d2ed3b2374a95af5c3b` |
 | PS5_MihawkGen (frame generation) | `c57232a9f16bcb6df5fe07c9bb631518f2b1cc0e` |
+
+In the configuration menu, **Graphics → HDR** switches between SDR (Off), Expanded HDR and Native HDR. The option is
+saved in `longshot_options.ini`. Enable HDR in the PS5's video settings for a compatible display. If VideoOut refuses
+the HDR10 swapchain, the game falls back to SDR. Switch HDR off and on to try again.
 
 Headers `gpu/vk` was compiled with there: Vulkan-Headers `v1.4.345`, SPIRV-Headers `vulkan-sdk-1.4.341.0`,
 VMA `v3.3.0`.
@@ -89,7 +93,7 @@ For players there is the builder (`ps5/builder/README.md`). A developer's whole 
 `ps5/builder/build_kit.sh` fetches and builds into `.local/`:
 
 ```
-export PS5_VULKAN=<a built PS5_Vulkan at 7f492b4c> PS5_MIHAWKGEN=<PS5_MihawkGen>
+export PS5_VULKAN=<a built PS5_Vulkan at 3929c452> PS5_MIHAWKGEN=<PS5_MihawkGen>
 cargo build --release -p longshot-builder                       # upstream's builder: it reads the game and translates it
 bash ps5/tools/build-rust.sh                                    # the game's Rust for the console (emulated TLS)
 B=target/release/longshot-builder W=$PWD/work/lift
