@@ -12,6 +12,8 @@ copy of Windows 11 24H2's structure has the Windows SDK's layout and numbers (wh
 printed, since create_swapchain asks at each swapchain. Also: with both 10-bit HDR10 formats listed, A2B10G10R10 is
 the one taken, in either order (#1682: gamescope's WSI layer lists A2R10G10B10 too, but on NVIDIA refuses a swapchain in
 it, the driver having only A2B10G10R10), and A2R10G10B10 alone still is. No game or GPU is needed.
+The PS5 fixture also checks that the menu offers and withdraws HDR10 through VideoOut, falls back to SDR after a refusal,
+and lets the player retry by toggling HDR off and on.
 """
 import argparse
 import os
@@ -40,7 +42,9 @@ def block(text, marker):
 FIXTURE = r"""
 #include <algorithm>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -70,10 +74,37 @@ void logf(const char* fmt, ...) {
 }
 VkFormat pick(const std::vector<VkSurfaceFormatKHR>& formats) {
     VkSurfaceFormatKHR fmt = formats[0];
+#ifdef __PROSPERO__
+    [[maybe_unused]] const bool hdr10_refused = false;
+#endif
 /* PICK */
     return fmt.format;
 }
 /* HINT */
+#ifdef __PROSPERO__
+static uint64_t pixel_format;
+static int record_videoout_format(VkFormat format, uint64_t pixel) {
+    if (format != VK_FORMAT_A2B10G10R10_UNORM_PACK32) std::abort();
+    pixel_format = pixel;
+    return 0;
+}
+[[maybe_unused]] static auto wsi_videoout_set_hdr10 = &record_videoout_format;
+enum VkResult { VK_SUCCESS, VK_ERROR_DEVICE_LOST, VK_ERROR_INITIALIZATION_FAILED };
+static VkResult result = VK_SUCCESS;
+
+bool create_swapchain([[maybe_unused]] unsigned width, [[maybe_unused]] unsigned height) {
+/* OFFER */
+    std::vector<VkSurfaceFormatKHR> formats{{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
+    if (pixel_format) formats.push_back({VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_COLOR_SPACE_HDR10_ST2084_EXT});
+    VkSurfaceFormatKHR fmt = formats[0];
+/* PICK */
+    if (result != VK_SUCCESS && dev.hdr) {
+/* FALLBACK */
+        return false;
+    }
+    return true;
+}
+#endif
 int main() {
     const std::vector<VkSurfaceFormatKHR> sdr{{VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR}};
     std::vector<VkSurfaceFormatKHR> hdr = sdr;
@@ -154,6 +185,27 @@ int main() {
         for (int k = 0; k < variants; k++) listed |= hn_hdr(1, -1) == hn_hdr(1, k);
         CHECK(listed);
     }
+#ifdef __PROSPERO__
+    opts.hdr = 0;
+    CHECK(create_swapchain(1920, 1080) && !dev.hdr && pixel_format == 0);
+    opts.hdr = 1;
+    wsi_videoout_set_hdr10 = nullptr;
+    CHECK(create_swapchain(1920, 1080) && !dev.hdr && pixel_format == 0);
+    wsi_videoout_set_hdr10 = &record_videoout_format;
+    CHECK(create_swapchain(1920, 1080) && dev.hdr && pixel_format != 0);
+    result = VK_ERROR_INITIALIZATION_FAILED;
+    CHECK(create_swapchain(1920, 1080) && !dev.hdr && pixel_format == 0);
+    CHECK(hn_hdr(1, -1) && std::strstr(hn_hdr(1, -1), "VideoOut refused HDR10"));
+    result = VK_SUCCESS;
+    CHECK(create_swapchain(1920, 1080) && !dev.hdr && pixel_format == 0);
+    opts.hdr = 0;
+    CHECK(create_swapchain(1920, 1080) && !dev.hdr && pixel_format == 0);
+    opts.hdr = 2;
+    CHECK(create_swapchain(1920, 1080) && dev.hdr && pixel_format != 0);
+    result = VK_ERROR_DEVICE_LOST;
+    CHECK(!create_swapchain(1920, 1080));
+    std::puts("PASS: PS5 VideoOut offers HDR10, recovers from refusal and permits retry");
+#endif
     std::puts("PASS: with HDR on and an SDR swapchain, the log and the HDR row say why (Windows' setting asked)");
 }
 """
@@ -247,6 +299,14 @@ def main():
     hint = block(menu, "const char* hn_hdr(int v, int variant) {")
     compile_and_run(args.cxx, FIXTURE.replace("/* ENUM */", enum.group(0)).replace("/* PICK */", pick)
                     .replace("/* HINT */", hint), "why")
+
+    offer_start = swap.find("    static bool hdr10_refused")
+    offer = (swap[offer_start:swap.index("#endif", offer_start)] if offer_start >= 0
+             else "[[maybe_unused]] const bool hdr10_refused = false;")
+    fallback = block(swap, "if (dev.hdr && !hdr10_refused") if "if (dev.hdr && !hdr10_refused" in swap else ""
+    compile_and_run(args.cxx, "#define __PROSPERO__\n" + FIXTURE.replace("/* ENUM */", enum.group(0))
+                    .replace("/* PICK */", pick).replace("/* HINT */", hint)
+                    .replace("/* OFFER */", offer).replace("/* FALLBACK */", fallback), "ps5")
 
     if os.name == "nt":
         begin = main_cpp.find("#ifdef _WIN32\n// (longshot) Windows 11 24H2's advanced colour info")
