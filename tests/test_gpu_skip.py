@@ -6,7 +6,7 @@
   program 53fcaee4dc45c6ee in a cutscene (its last freeze, the restarts after it), one with no freeze, one whose freeze is its
   last line, one with an earlier run's freeze and restarts after it.
 - the builder's list (RX_VK_GPU_SKIP, from ps5/builder/known_gpu_hangs.txt): left out from the start, never in the ini
-  text, marked (build) in the row's line, drawn again by the row's Enter for the run; every key matches all 64 bits only:
+  text unless a key is also on the player's list; every key matches all 64 bits only:
   a key without bit 63 (a crash trace's from before it was kept) does not leave out the program with bit 63 set.
 - bit 63 of Program::key survives draw(), dispatch(), ps5_write_crash_trace() and last_freeze() without being cleared
   for is_compute.
@@ -106,11 +106,10 @@ int main(int argc, char** argv) {
     // the builder's list, from the environment (the check runs with RX_VK_GPU_SKIP set: main's caller)
     assert(gpu_skip::from_build().size() == 2);   // (a short key and a repeat passed over)
     assert(gpu_skip::contains(0x1111111111111111ull) && gpu_skip::contains(0x2222222222222222ull));
-    assert(gpu_skip::from_build_has(0x1111111111111111ull) && gpu_skip::total() == 2);
+    assert(gpu_skip::from_build_has(0x1111111111111111ull));
     // all 64 bits: a key without bit 63 does not leave out the program with it (one every frame may need)
     assert(!gpu_skip::contains(0x9111111111111111ull) && !gpu_skip::from_build_has(0x9111111111111111ull));
     assert(gpu_skip::to_text().empty());   // (not the player's: never written to the ini)
-    assert(gpu_skip::describe() == "1111111111111111 (build), 2222222222222222 (build)");
     // the player's list
     assert(!gpu_skip::contains(0x53fcaee4dc45c6eeull));
     assert(gpu_skip::add(0x53fcaee4dc45c6eeull));
@@ -119,14 +118,11 @@ int main(int argc, char** argv) {
     assert(gpu_skip::contains(0x53fcaee4dc45c6eeull) && !gpu_skip::contains(0x53fcaee4dc45c6efull));
     assert(gpu_skip::add(0x0123456789abcdefull));
     assert(gpu_skip::to_text() == "53fcaee4dc45c6ee,0123456789abcdef");
-    assert(gpu_skip::total() == 4);
-    assert(gpu_skip::describe() ==
-           "53fcaee4dc45c6ee, 0123456789abcdef, 1111111111111111 (build), 2222222222222222 (build)");
-    assert(gpu_skip::add(0x1111111111111111ull) && gpu_skip::total() == 4);   // (a builder's key the player adds: counted once)
-    assert(gpu_skip::describe() == "53fcaee4dc45c6ee, 0123456789abcdef, 1111111111111111, 2222222222222222 (build)");
+    assert(gpu_skip::add(0x1111111111111111ull));   // (a builder's key also on the player's list)
+    assert(gpu_skip::to_text() == "53fcaee4dc45c6ee,0123456789abcdef,1111111111111111");
     gpu_skip::clear();
     assert(gpu_skip::count.load() == 0 && !gpu_skip::contains(0x53fcaee4dc45c6eeull) && gpu_skip::to_text().empty());
-    assert(gpu_skip::contains(0x1111111111111111ull) && gpu_skip::total() == 2);   // (the player's list only)
+    assert(gpu_skip::contains(0x1111111111111111ull) && gpu_skip::contains(0x2222222222222222ull));
     for (uint64_t k = 1; k <= gpu_skip::kMax; k++) assert(gpu_skip::add(k));
     assert(!gpu_skip::add(1000));   // (full)
     // the ini's text: keys of 16 hex digits; a short one, a long one and words passed over
@@ -182,11 +178,6 @@ int main(int argc, char** argv) {
     assert(!gpu_skip::new_to_run(0x4ba2f076e4a94acfull, 44901 + gpu_skip::kNewFrames));
     gpu_skip::note_drawn(0x0000000000000007ull, 0);         // (frame 0 is a frame, not none)
     assert(gpu_skip::drawn_since(0x0000000000000007ull) == 0);
-    // the row's Enter: every one drawn again, the builder's for this run
-    gpu_skip::add(0x53fcaee4dc45c6eeull);
-    gpu_skip::restore_all();
-    assert(!gpu_skip::contains(0x53fcaee4dc45c6eeull) && !gpu_skip::contains(0x1111111111111111ull));
-    assert(gpu_skip::total() == 0 && gpu_skip::describe().empty() && gpu_skip::to_text().empty());
     // the last freeze: argv[1] the real trace, [2] none, [3] a freeze as the last line, [4] restarts after the freeze
     gpu_skip::Freeze f = gpu_skip::last_freeze(text_of(argv[1]));
     assert(f.found && f.key == 0x53fcaee4dc45c6eeull && f.compute && f.present == 6674);
@@ -252,7 +243,7 @@ def sources():
          "the probe does not stop first when the Shader probe row is off")
     header = (ROOT / "gpu/vk/vk_menu.h").read_text(encoding="utf-8")
     need("int shader_probe = 0;" in header, "the Shader probe row is not off by default")
-    # the menu: the Debug tab's three rows, a module (gpu/vk/menu/gpu_freeze.cpp) after Save pipeline list
+    # The Debug tab keeps the two toggles after Save pipeline list.
     module = (ROOT / "gpu/vk/menu/gpu_freeze.cpp").read_text(encoding="utf-8")
     need('menu::tab("debug")' in module, "gpu_freeze.cpp does not put its rows on the Debug tab")
 
@@ -263,10 +254,8 @@ def sources():
 
     need(re.search(r'\.label = "Shader probe",.*?\.kind = menu::Kind::Toggle,\s*\.value = &opts\.shader_probe,',
                    row("shader_probe"), re.S), "the Debug tab has no Shader probe row")
-    skipped = row("skipped_shaders")
-    need('.label = "Skipped shaders"' in skipped and ".kind = menu::Kind::Action" in skipped and
-         "menu_skipped_text()" in skipped and ".on_activate = MENU_HOOK(menu_skipped_restore)" in skipped,
-         "the Debug tab has no Skipped shaders row")
+    need('.key = "skipped_shaders"' not in module and '.label = "Skipped shaders"' not in module,
+         "the Debug tab still has the Skipped shaders row")
     # (GPU freeze shader: an On/Off flag, off by default; on, the last freeze's shader left out when turned on and each start)
     need("int gpu_freeze_skip = 1;" in header, "the GPU freeze shader row is not on by default")
     # (a file from before options_version 8 wrote its 0, the off default then, whether chosen or not: on for it too)
@@ -296,10 +285,6 @@ def sources():
     need('mine |= key == "gpu_skip";' in menu and 'fprintf(f, "gpu_skip=%s\\n", gpu_skip::to_text().c_str());' in menu and
          'if (!strcmp(line, "gpu_skip")) gpu_skip::from_text(eq + 1);' in menu, "gpu_skip= is not kept, written and read")
     need(".on_activate" not in row("gpu_freeze_shader"), "the GPU freeze shader row is a flag: A or Enter turns it, not a Skip of its own")
-    press = body(menu, "void menu_skipped_restore() {")
-    need("gpu_skip::restore_all()" in press and press.count("save()") == 1, "Enter on Skipped shaders does not restore (the builder's too) and save")
-    need("gpu_skip::total()" in body(menu, "std::string skipped_cell(") and "gpu_skip::describe()" in body(menu, "const char* skipped_hint("),
-         "the Skipped shaders row does not count and list the builder's too")
     # the watchdog
     freeze = ps5[ps5.index('ps5_write_crash_trace("GPU_FREEZE_2S", room >> 20);'):]
     freeze = freeze[:freeze.index("zone_boost_update_mem(")]
