@@ -20,8 +20,9 @@ std::string mic_key(const char* name);
 void refresh_mics();   // (the host's microphones listed again, the row on mic_want's)
 void mic_tell_host();
 
-// (the microphone test: on while the player has it on (Test microphone), the levels the host measured and its state)
+// (the microphone test and live Audio-tab demonstrator: levels and state measured by the host)
 extern bool mic_testing;
 extern int mic_levels[2], mic_test_state;
+const char* mic_source_label();
 void mic_test_tick(bool focused);
 } // namespace mkwvk

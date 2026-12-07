@@ -214,16 +214,31 @@ void mic_chosen() {
     mic_row_ends();
     mic_tell_host();
 }
-bool mic_testing = false; // session only, never saved or restored
+bool mic_testing = false; // session only, never saved or restored (toggles the detailed % -> % meter in the help panel)
 int mic_levels[2] = {}, mic_test_state = 0;
 
-/* Called at tick exit (vk_menu.cpp menu_tick), after every navigation/close path. Only an explicit button enables capture:
-   the test stops off the Audio tab (menu_on_tab: the menu closed, another tab or a page), without the focus or with the
-   Microphone Off. */
+const char* mic_source_label() {
+    if (opts.mic <= 0) return "Off";
+    if (opts.mic >= 2 && !(mic_missing && opts.mic == 2 + mic_listed) && can_mic()) {
+        const char* n = host->mic_name(opts.mic - 2);
+        if (n && strstr(n, "DualSense")) return "DualSense microphone";
+        if (n && *n) return n;
+    }
+    if (can_mic() && mic_listed == 1) {
+        const char* n = host->mic_name(0);
+        if (n && strstr(n, "DualSense")) return "DualSense microphone";
+    }
+    return "Default";
+}
+
+/* Called at tick exit (vk_menu.cpp menu_tick), after every navigation/close path. Capture runs automatically while focused
+   on the Audio tab with a microphone enabled (feeding the live 14-segment Microphone level row, plus the help panel's
+   detailed meter while Test microphone is toggled on) and stops immediately on leaving Audio, closing, losing focus or Off. */
 void mic_test_tick(bool focused) {
-    if (!focused || !menu_on_tab("audio") || opts.mic == 0) mic_testing = false;
+    const bool off_audio = !focused || !menu_on_tab("audio") || opts.mic == 0;
+    if (off_audio) mic_testing = false;
     mic_levels[0] = mic_levels[1] = 0;
-    mic_test_state = host && host->mic_test ? host->mic_test(mic_testing, opts.microphone_gain, mic_levels) : 0;
+    mic_test_state = host && host->mic_test ? host->mic_test(!off_audio, opts.microphone_gain, mic_levels) : 0;
     if (!(mic_test_state & 1)) mic_testing = false;
 }
 #endif
@@ -236,6 +251,18 @@ MODULE_HINTS(hn_audio_output, 0, "5.1 when the selected/default output has 5.1 o
              "Stereo, whatever the device has.", "5.1, whatever the device has. Mixed down on stereo speakers.",
              "The stereo average in both ears. Changes live on stereo output; restart from 5.1.")
 #ifndef MENU_LAYOUT_ONLY
+/// Live Microphone level row's hint variants (measured for help box sizing, and shown below the help paragraph)
+const char* hn_mic_level(int, int variant) {
+    if (variant > 3) return nullptr;
+    if (variant == 0) return "Off";
+    if (variant == 1) return "Microphone unavailable";
+    if (variant == 2) return "Clipping";
+    if (variant == 3) return "DualSense microphone";
+    if (opts.mic <= 0 || (mic_test_state & 32)) return "Off";
+    if (!(mic_test_state & 2)) return "Microphone unavailable";
+    if (mic_test_state & 16) return "Clipping";
+    return mic_source_label();
+}
 /// Test microphone's button: what a press does now
 const char* tx_mic_test(int) {
     return !host || !host->mic_test ? "Unavailable" : opts.mic == 0 ? "Microphone Off" : mic_testing ? "Stop test" : "Start test";
@@ -287,6 +314,12 @@ MENU_MODULE(audio) {
               .lo = 0, .hi = 400, .step = 10,
               .preset_exempt = true,
               .text = menu_text::percent})
+        .row({.key = "microphone_level",
+              .label = "Microphone level",
+              .help = "Live input level from the selected microphone. On PS5, choose the controller microphone in Control Center > Mic.",
+              .kind = menu::Kind::Action,
+              .preset_exempt = true,
+              .hint = MENU_HOOK(hn_mic_level)})
         .row({.key = "test_microphone",
               .label = "Test microphone",
               .help = "Start or stop microphone capture. No playback or audio files. You can adjust Microphone gain while "

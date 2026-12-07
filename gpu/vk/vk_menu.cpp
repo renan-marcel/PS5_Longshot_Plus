@@ -2021,7 +2021,8 @@ float banner_h(const ui::Ctx& c) { return std::max(52 * c.s, c.safe + 36 * c.s);
 
 /// (the Bug report's line under its help once saved, below: measure_help makes room for the longest)
 bool mic_help_row(const Row& r) {
-    return r.tab == TAB_AUDIO && (!strcmp(r.name, "Test microphone") || !strcmp(r.name, "Microphone gain"));
+    return r.tab == TAB_AUDIO &&
+           (!strcmp(r.name, "Test microphone") || !strcmp(r.name, "Microphone gain") || !strcmp(r.name, "Microphone level"));
 }
 std::string mic_help_text(const char* help) {
     // Whole-string lookup: translate each complete paragraph before joining the shared explanation.
@@ -2642,6 +2643,49 @@ namespace {   // (#1633: the anonymous namespace again, after what the modules a
 const char* const tab_titles[TAB_COUNT] = {"Graphics", "Audio", "Gameplay", "Controls", "Amiibo", "Mods", "Debug"};
 inline const char* tab_title(int t) { return t >= 0 && t < TAB_COUNT ? tab_titles[t] : "Settings"; }
 inline bool cheat_is_toggle(int c) { return c == 0 || c == 1 || c == 7; }
+inline bool is_mic_level_row(const Row& r) {
+    return r.tab == TAB_AUDIO && !r.value && !r.heading && r.name && strcmp(r.name, "Microphone level") == 0;
+}
+
+void mic_level_cell(ui::Ctx& c, ImVec2 va, ImVec2 vb, bool selected) {
+    const float s = c.s, rh = vb.y - va.y, in = 4 * s;
+    value_frame(c, va, vb, selected);
+    constexpr int kSegs = 14;
+    const float pad_x = in + 10 * s;
+    const float bar_w = std::min(154 * s, (vb.x - va.x - 2 * in) * 0.50f);
+    const float bx1 = vb.x - pad_x;
+    const float bx0 = bx1 - bar_w;
+    const float gap = 3 * s;
+    const float seg_w = (bar_w - gap * (kSegs - 1)) / (float)kSegs;
+    const float bh = std::max(10 * s, (rh - 2 * in) * 0.50f);
+    const float by0 = va.y + (rh - bh) * 0.5f;
+    const float by1 = by0 + bh;
+    const bool off = opts.mic <= 0 || (mic_test_state & 32);
+    const bool open = !off && (mic_test_state & 2);
+    const bool fresh = open && (mic_test_state & 8);
+    const bool clip = fresh && (mic_test_state & 16);
+    const float norm = fresh ? std::sqrt(std::clamp(mic_levels[1], 0, 1000) / 1000.0f) : 0.0f;
+    const int lit = clip ? kSegs : fresh ? std::clamp((int)std::lround(norm * kSegs), mic_levels[1] > 0 ? 1 : 0, kSegs) : 0;
+    const ImU32 off_col = ui::alpha(ui::kEdge, 0.38f);
+    for (int i = 0; i < kSegs; i++) {
+        const float sx0 = bx0 + i * (seg_w + gap);
+        const float sx1 = sx0 + seg_w;
+        ImU32 col = off_col;
+        if (i < lit) {
+            if (i >= 11) col = ui::rgba(235, 92, 68, 255);
+            else if (i >= 8) col = ui::kGoldHi;
+            else col = ui::rgba(92, 206, 132, 255);
+        }
+        c.d->AddRectFilled(ImVec2(sx0, by0), ImVec2(sx1, by1), col, 2 * s);
+    }
+    const char* raw_status = off ? "Off" : !open ? "Microphone unavailable" : clip ? "Clipping" : mic_source_label();
+    const char* status = i18n::tr(raw_status);
+    const ImU32 ink = clip ? ui::rgba(235, 92, 68, 255) : open ? ui::kInk : ui::kDim;
+    const float text_max = std::max(20 * s, bx0 - va.x - pad_x - 8 * s);
+    ui::text_mid(c, c.f.body, 15.5f * s, va.x + pad_x, va.y + rh * 0.5f, ink,
+                 fit(c, c.f.body, 15.5f * s, text_max, status, false).c_str());
+    if (selected) value_glow(c, va, vb);
+}
 
 /// Draws a row's value cell (slider, toggle, choice, or subpage arrow), shared between the full menu and tuning bar
 void row_value_cell(ui::Ctx& c, const Row& r, ImVec2 va, ImVec2 vb, bool selected, float* t0, float* t1) {
@@ -2658,8 +2702,10 @@ void row_value_cell(ui::Ctx& c, const Row& r, ImVec2 va, ImVec2 vb, bool selecte
     } else if (const FieldRow* f = field_row(r)) {
         text_cell(c, va, vb, *f->field, selected, editing == f->field, "None");
     } else if (!r.value) {
+        if (is_mic_level_row(r))
+            mic_level_cell(c, va, vb, selected);
         // (#1633: a module's button with a text of its own, as Test microphone's: Start test, Stop test)
-        if (r.setting && r.setting->kind == menu::Kind::Action && r.setting->text)
+        else if (r.setting && r.setting->kind == menu::Kind::Action && r.setting->text)
             choice_cell(c, va, vb, r.setting->text(0), selected, false, false);
         else if (pending == &r) choice_cell(c, va, vb, "Press again to confirm", selected, false, false);
         else {
@@ -3036,7 +3082,7 @@ void draw_options(ui::Ctx& c) {
         } else if (selr.cheat >= 0) {
             if (const char* says = cheat_confirm(selr.cheat)) prompt_list[prompts_n++] = {ui::kConfirm, says};
             prompt_list[prompts_n++] = {ui::kCompact, "Compact", compact_key_name};
-        } else {
+        } else if (!is_mic_level_row(selr)) {
             prompt_list[prompts_n++] = {ui::kConfirm, confirms ? (pending == &selr ? "Confirm" : selr.name) : selr.setting && selr.setting->verb ? selr.setting->verb : "Open"};
         }
         if (page_parent(cur_tab) >= 0) prompt_list[prompts_n++] = {ui::kBack, "Back"};   // (Esc: to Controls, Audio, Gameplay or Debug)

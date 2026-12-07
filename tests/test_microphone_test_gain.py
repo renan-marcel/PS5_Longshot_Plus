@@ -38,9 +38,10 @@ def main():
     initializer = block(backend, 'static const MkwVkHost vk_host =')
     assert initializer.index('host_take_text,') < initializer.index('hos_audio_output_state,') < initializer.index('hos_mic_test,')
     assert 'int microphone_gain = 100;' in header
-    for row in ('Microphone gain', 'Test microphone'):
+    for row in ('Microphone gain', 'Microphone level', 'Test microphone'):
         assert '{TAB_AUDIO, "'+row+'"' in menu
-    assert '{TAB_AUDIO, "Microphone level"' not in menu
+    level_cell = block(menu, 'void mic_level_cell(ui::Ctx& c, ImVec2 va, ImVec2 vb, bool selected) {')
+    assert 'constexpr int kSegs = 14;' in level_cell and 'hits.' not in level_cell
     assert 'mic_tick{mine}' in menu and '~MicTick() { mic_test_tick(focused); }' in menu
     assert 'mic_testing = !mic_testing;' in menu
     # The meter must never register slider hit bounds: it has no editable row value.
@@ -138,16 +139,16 @@ const char* const kTabIds[] = {"graphics", "audio"};
 @ON_TAB@
 @HELPER@
 int main() {
-    mic_test_tick(true); assert(!enabled_seen); // entering Audio alone never starts capture
+    mic_test_tick(true); assert(enabled_seen && !mic_testing && gain_seen == 100 && mic_levels[1] == 200); // live Audio-tab preview feeds Microphone level without starting Test microphone
     mic_testing = true; opts.microphone_gain = 200;
-    mic_test_tick(true); assert(enabled_seen && gain_seen == 200 && mic_levels[1] == 200);
+    mic_test_tick(true); assert(enabled_seen && mic_testing && gain_seen == 200 && mic_levels[1] == 200);
     mic_test_tick(false); assert(!mic_testing && !enabled_seen && !mic_levels[1]);
     mic_testing = true; open_now = false; mic_test_tick(true); assert(!mic_testing && !enabled_seen);
     open_now = true; mic_testing = true; cur_tab = 0; mic_test_tick(true); assert(!mic_testing && !enabled_seen);
     cur_tab = TAB_AUDIO; mic_testing = true; page = 1; mic_test_tick(true); assert(!mic_testing && !enabled_seen);
     page = 0; mic_testing = true; opts.mic = 0; mic_test_tick(true); assert(!mic_testing && !enabled_seen);
-    opts.mic = 1; mic_test_tick(true); assert(!mic_testing); // restoring a device does not restart a test
-    host = nullptr; mic_testing = true; mic_test_tick(true); assert(!mic_testing && !mic_test_state);
+    opts.mic = 1; enabled_seen = 0; mic_test_tick(true); assert(enabled_seen && !mic_testing); // restoring a device resumes live level row without restarting manual help test
+    host = nullptr; mic_testing = true; enabled_seen = 0; mic_test_tick(true); assert(!mic_testing && !mic_test_state && !enabled_seen);
 }
 '''.replace('@HELPER@', block(menu, 'void mic_test_tick(bool focused)')).replace('@ON_TAB@', block(menu, 'bool menu_on_tab(const char* tab) {'))
         (work/'menu.cpp').write_text(cpp, encoding='utf-8')
