@@ -164,7 +164,9 @@ class MenuI18nTests(unittest.TestCase):
             "Leaving Audio, closing the menu or selecting Off stops the test; the game can still use the mic."
         )
         texts = (
-            "Microphone gain", "Test microphone", gain_help, test_help, explanation,
+            "Microphone gain", "Microphone level", "Test microphone", gain_help, test_help, explanation,
+            "Live input level from the selected microphone. On PS5, choose the controller microphone in Control Center > Mic.",
+            "DualSense microphone",
             "Testing: %d%% -> %d%%", "Test stopped", "Microphone unavailable", "Waiting for samples", "Clipping",
             "Default fallback", " (Default fallback)", "Microphone Off", "Stop test", "Start test", "Unavailable",
         )

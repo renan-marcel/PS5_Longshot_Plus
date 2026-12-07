@@ -22,7 +22,7 @@ def main():
     args = parser.parse_args()
     menu = (ROOT/'gpu/vk/vk_menu.cpp').read_text(encoding='utf-8')
     ui = (ROOT/'gpu/vk/vk_ui.h').read_text(encoding='utf-8')
-    assert '{TAB_AUDIO, "Microphone level"' not in menu
+    assert 'bool is_mic_level_row(' in menu and 'void mic_level_cell(' in menu
     options = block(menu, 'void draw_options(')
     assert 'const bool mic_help = mic_help_row(selr);' in options
     assert 'bar_top - 10 * s, mic_help)' in options and 'bar_top - 12 * s, mic_help)' in options
@@ -110,6 +110,7 @@ void slider_cell(ui::Ctx&,ImVec2 a,ImVec2 b,const char* label,int peak,bool sele
 int main() {
     assert(mic_help_row({TAB_AUDIO,"Test microphone"}));
     assert(mic_help_row({TAB_AUDIO,"Microphone gain"}));
+    assert(mic_help_row({TAB_AUDIO,"Microphone level"}));
     assert(!mic_help_row({TAB_AUDIO,"Volume"}) && !mic_help_row({0,"Test microphone"}));
     const std::string help=mic_help_text("Start or stop capture.");
     assert(help.find("Start or stop capture.\n\nShows microphone signal strength") == 0);
