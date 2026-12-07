@@ -34,7 +34,7 @@ Nintendo Switch 2, with a desktop **builder** for Windows, Linux and macOS.
 
 ## How it works
 
-1. The builder reads the game's ARM64 program from your `.nup` and translates it to C (`nx2/lift.py`).
+1. The builder reads the game's ARM64 program from your `.nup` and translates it to LLVM IR (`longshot-builder`, Rust).
 2. That C is compiled for the PS5 (`x86_64-sie-ps5`) and linked with Longshot's runtime (`host/`), which plays the
    part of the Switch's system, and the Vulkan renderer (`gpu/vk/`), which replays the game's NVN2 graphics on
    RADV, Mesa's Vulkan driver for AMD GPUs, ported to the PS5 (`PS5_Vulkan`).
@@ -49,8 +49,8 @@ More detail: [docs/architecture-overview.md](docs/architecture-overview.md), [do
 ## What's new in v0.3.40-plus
 
 - **`.zip` mod packages and a Mods tab.** RomFS mods can be folders or `.zip` files (Store or Deflate). Each ZIP is
-  checked, extracted once to `mod_cache/` and reused while it is unchanged. The menu's **Mods** tab turns each one on
-  or off, saved in `longshot_mods.ini`.
+  checked, extracted once to `modcache/` and reused while it is unchanged. The menu's **Mods** tab reorders mods and
+  turns each one on or off, saved in `mods.json`.
 - **DualSense microphone.** Captured on the console (with +6 dB gain) for the game's ocarina hint and the menu's level
   meter.
 - **Virtual amiibo.** The game's `nn::nfp` calls are answered by a built-in amiibo core. The builder can download the
@@ -121,7 +121,7 @@ Each file has a `.sha256` beside it.
    - **Game data as a folder**: loose files in `Data/` instead of packs, only if you need them.
    - **Skip shaders known to hang the GPU**: on by default (`ps5/builder/known_gpu_hangs.txt`).
    - **Memory to use**: lower it on a PC with little free memory.
-5. Press **Build**. The steps are: reading the game's program, translating it to C, compiling for the console,
+5. Press **Build**. The steps are: reading the game's program, translating the game's code, compiling for the console,
    linking, making the title folder, listing the game's shaders, extracting the game's data and, if chosen,
    downloading the amiibo. **Stop** keeps what is done; the next Build continues from there.
 
@@ -190,7 +190,7 @@ Tabs: **Graphics**, **Audio**, **Gameplay**, **Controls**, **Amiibo**, **Debug**
 | Microphone (Audio) | The DualSense's microphone, with a level meter |
 | Show clock, memory graph (Gameplay) | Optional overlays |
 | Game language (Gameplay) | *Follow the console* or a fixed language; applies after a restart |
-| GPU freeze shader, Shader probe (Debug) | Name and skip a shader that froze the GPU |
+| GPU freeze shader, Shader probe (Debug) | On/Off: skip a shader new to the run that froze the GPU, saved at the freeze |
 
 Settings are saved in `longshot_options.ini`; delete it to go back to the defaults. DLSS, XeSS, Reflex, Anti-Lag,
 V-Sync, keyboard/mouse rows and Discord do not apply on the console.
@@ -211,16 +211,17 @@ Rumble works. Motion controls and the touch pad's surface are not read.
 ## Mods
 
 Copy RomFS mods to `/data/homebrew/PPSA99198/mods/`, as a folder (`mods/<name>/romfs/...`) or a `.zip` (containing
-`romfs/...` or `<name>/romfs/...`). In the menu's **Mods** tab, turn each one on or off; restart the game to apply.
+`romfs/...` or `<name>/romfs/...`). In the menu's **Mods** tab, reorder them or turn each one on or off (saved in
+`mods.json`); restart the game to apply.
 
-- A new ZIP starts **Disabled**. Folder mods start enabled unless their name starts with `-` or `_`.
-- When two mods have the same file, the one whose path sorts last wins (`01-...`, `02-...` set the order).
-- Only RomFS mods load. ExeFS patches (`.pchtxt`, `.ips`) are shown as **Incompatible**: the game's code is compiled
-  ahead of time.
-- A mod file larger than the game's own needs the resource size table grown for it.
-- Active ZIPs are extracted to `mod_cache/`; it can be deleted with the game closed.
+- Folder and `.zip` mods start enabled unless their name starts with `-` or `_`.
+- When two mods have the same file, the one lower in the **Mods** tab wins (with no `mods.json`, alphabetical by name:
+  `01-...`, `02-...`).
+- Only RomFS mods load at runtime. ExeFS patches (`.pchtxt`, `.ips`) are applied ahead of time at build time.
+- Mod resource size tables and grown files are merged automatically into `modcache/rsizetable.zs`.
+- Active ZIPs are extracted to `modcache/zips/`; `modcache/` can be deleted with the game closed.
 
-Full rules, limits and the file contract: [docs/mods.md](docs/mods.md).
+Full rules, limits and the file contract: [docs/dev/reference/mods.md](docs/dev/reference/mods.md).
 
 ---
 
@@ -254,10 +255,10 @@ More: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 ├── Data/, Data.idx             the game's data: 53 packs and their index (copy Data.idx last)
 ├── longshot_env.txt            the console profile's switches
 ├── longshot_options.ini        your menu settings
-├── longshot_mods.ini           your mod choices
+├── mods.json                   your mod order and switches
 ├── language.txt                the menu's Game language
 ├── user/                       YOUR SAVES: back them up
-├── mods/, mod_cache/           your mods and the extracted ZIPs
+├── mods/, modcache/            your mods, extracted ZIPs and merged size table
 ├── amiibo/                     the amiibo catalogue, if downloaded
 ├── fsr4/lite/                  optional FSR 4 files
 ├── cache/, radv-shader-cache/  shaders made as you play (safe to delete)
@@ -268,7 +269,7 @@ More: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 
 ## Updating and saves
 
-1. Back up `user/`, `longshot_options.ini` and `longshot_mods.ini` from the console over FTP.
+1. Back up `user/`, `longshot_options.ini` and `mods.json` from the console over FTP.
 2. Build again with the new builder (into the same folder, so `longshot-ps5-work` makes it shorter).
 3. Copy the new `PPSA99198` over the one on the console. Saves and settings are kept.
 
@@ -279,8 +280,10 @@ After an update that changes the renderer, deleting `cache/` and `radv-shader-ca
 ## Known issues
 
 - **Monster Coliseum**: a compute shader (`53fcaee4dc45c6ee`) can hang the GPU. The builder leaves known hanging
-  shaders out by default (what they draw is missing). After a freeze, **Debug → GPU freeze shader** names the shader
-  and **Skip** leaves it out from then on.
+  shaders out by default (what they draw is missing). With **Debug → GPU freeze shader** on (the default), a shader
+  the GPU stops on is left out from then on and added to the list in `longshot_options.ini` at the freeze, so the next
+  start goes past it. Only a shader new to that run (first drawn in the last 600 frames) is left out: one that ran long
+  before without a freeze may be one the whole picture needs, and leaving it out turns the screen black.
 - **Base PS5 memory**: after long sessions with many area changes the title may close on purpose when free memory runs
   low, to protect your save. Start it again from the home screen. Saving before changing areas and using 1280x720
   helps.
@@ -305,7 +308,7 @@ After an update that changes the renderer, deleting `cache/` and `radv-shader-ca
 
 ## For developers
 
-- Development guide: [docs/development.md](docs/development.md). PS5 port: [docs/PS5.md](docs/PS5.md) and
+- Development guide: [docs/dev/README.md](docs/dev/README.md). PS5 port: [docs/PS5.md](docs/PS5.md) and
   [ps5/README.md](ps5/README.md).
 - The kit (everything of the title that is not the game) is built by `ps5/builder/build_kit.sh`; the packages by
   `ps5/builder/package.py`. The **Builder release** workflow builds and attaches them when a release is published.

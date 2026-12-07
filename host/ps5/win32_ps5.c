@@ -66,6 +66,9 @@ void hos_ps5_klog_now(const char *fmt, ...) {
     line[n] = '\n', line[n + 1] = 0;
     sceKernelDebugOutText(0, line);
 }
+/* (host/ps5/trace_ps5.c: a line in /app0/longshot_trace.txt, on the disk when it returns) */
+void hos_ps5_trace(const char *fmt, ...);
+void hos_ps5_trace_start(void);
 
 /* ---- the guest window ---------------------------------------------------------------------------------------- */
 enum { U_RESERVED = 0, U_COMMITTED = 1 };
@@ -302,12 +305,66 @@ int hos_ps5_unit_backed(uintptr_t addr);
    memory kept for the next commits; the parts of units only partly inside read as zero. Without it every scene the game
    loaded added memory it never returned: 7.1 GB of guest pages when Link's house loaded, and the next page found none.
    Pages a GPU import holds never come here (host/hos_mem.c keeps and zeroes those). */
+_Thread_local const char *hos_ps5_decommit_why;
+/* (longshot) HOS_PS5_DECOMMIT_WATCH=1: each give-back of whole units is asked of the renderer first (rx_guest_discard with no
+   run handed back: the bytes a GPU import, or a pool of the game's the GPU reads, still holds in it), and a give-back of
+   memory the GPU may still read goes into logs/decommit_watch.txt with its caller: unmapped under the GPU, a page the GPU
+   reads faults, which stops it. =2: such units are zeroed and kept instead, as host/hos_mem.c does with what an import holds.
+   The heap's give-back asks inside rx_guest_discard already, its locks held: not again (rx_guest_discard_active) */
+void hos_ps5_logfile(const char *name, const char *line);   /* (host/ps5/ps5_logfile.c) */
+int rx_guest_discard_active(void);
+int64_t rx_guest_discard(uint64_t lo, uint64_t hi, void (*free_run)(void *ctx, uint64_t run_lo, uint64_t run_hi), void *ctx);
+static int decommit_watch_mode(void) {
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("HOS_PS5_DECOMMIT_WATCH");
+        mode = e && *e >= '1' && *e <= '2' ? *e - '0' : 0;
+    }
+    return mode;
+}
+static int decommit_watched(uintptr_t ulo, uintptr_t uhi) {   /* (1: keep the units, zeroed) */
+    const char *why = hos_ps5_decommit_why ? hos_ps5_decommit_why : "unnamed";
+    hos_ps5_decommit_why = NULL;
+    const int mode = decommit_watch_mode();
+    if (!mode || rx_guest_discard_active()) return 0;
+    static uint64_t asked, held_n, held_bytes;
+    const int64_t held = rx_guest_discard(ulo, uhi, NULL, NULL);
+    const uint64_t n = __atomic_add_fetch(&asked, 1, __ATOMIC_RELAXED);
+    if (held > 0) {
+        const uint64_t k = __atomic_add_fetch(&held_n, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&held_bytes, (uint64_t)held, __ATOMIC_RELAXED);
+        if (k <= 4000) {
+            char line[256];
+            snprintf(line, sizeof line, "t=%.1f %s: %#llx+%#llx, %lld KB of it a GPU import or pool holds%s", now_ms() / 1000.0,
+                     why, (unsigned long long)ulo, (unsigned long long)(uhi - ulo), (long long)(held >> 10),
+                     mode == 2 ? ": kept, zeroed" : ": given back");
+            hos_ps5_logfile("decommit_watch.txt", line);
+        }
+    }
+    if (n % 2000 == 0) {
+        char line[160];
+        snprintf(line, sizeof line, "t=%.1f %llu give-backs asked, %llu of them held by the GPU (%llu MB)", now_ms() / 1000.0,
+                 (unsigned long long)n, (unsigned long long)__atomic_load_n(&held_n, __ATOMIC_RELAXED),
+                 (unsigned long long)(__atomic_load_n(&held_bytes, __ATOMIC_RELAXED) >> 20));
+        hos_ps5_logfile("decommit_watch.txt", line);
+    }
+    if (held <= 0 || mode != 2) return 0;
+    for (uintptr_t at = ulo; at < uhi; at += UNIT)   /* (zeroed where backed: a unit not backed reads as zero already) */
+        if (hos_ps5_unit_backed(at)) memset((void *)at, 0, UNIT);
+    return 1;
+}
 int hos_ps5_decommit(void *addr, size_t size) {
     const uintptr_t lo = (uintptr_t)addr, hi = lo + size;
     if (!size || !window_reserved || !in_window(lo, hi)) return 0;
     const uintptr_t ulo = (lo + UNIT - 1) & ~(uintptr_t)(UNIT - 1), uhi = hi & ~(uintptr_t)(UNIT - 1);
     if (ulo >= uhi) {   /* (no whole unit) */
+        hos_ps5_decommit_why = NULL;
         if (hos_ps5_unit_backed(lo) && hos_ps5_unit_backed(hi - 1)) memset(addr, 0, size);
+        return 1;
+    }
+    if (decommit_watched(ulo, uhi)) {   /* (=2: the GPU may read them: zeroed, the parts of units only partly inside too) */
+        if (lo < ulo && hos_ps5_unit_backed(lo)) memset(addr, 0, ulo - lo);
+        if (uhi < hi && hos_ps5_unit_backed(uhi)) memset((void *)uhi, 0, hi - uhi);
         return 1;
     }
     if (lo < ulo && hos_ps5_unit_backed(lo)) memset(addr, 0, ulo - lo);
@@ -528,7 +585,7 @@ static void *reserve_elsewhere(void *addr, SIZE_T size) {
 void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect) {
     const uintptr_t a = (uintptr_t)addr;
     if (type & MEM_RESET) {   /* (the contents are not wanted: they read as zero after this) */
-        if (in_window(a, a + size)) hos_ps5_decommit(addr, size);
+        if (in_window(a, a + size)) hos_ps5_decommit_why = "VirtualAlloc MEM_RESET", hos_ps5_decommit(addr, size);
         return addr;
     }
     if (a == HOS_PS5_GUEST_LO && size == HOS_PS5_GUEST_HI - HOS_PS5_GUEST_LO && !(type & MEM_COMMIT)) {
@@ -586,7 +643,7 @@ int hos_ps5_commit_now(void *addr, size_t size) {
 BOOL VirtualFree(void *addr, SIZE_T size, DWORD type) {
     const uintptr_t a = (uintptr_t)addr;
     if (in_window(a, a + (size ? size : 1))) {
-        if (type & MEM_DECOMMIT) hos_ps5_decommit(addr, size);
+        if (type & MEM_DECOMMIT) hos_ps5_decommit_why = "VirtualFree MEM_DECOMMIT", hos_ps5_decommit(addr, size);
         return TRUE;
     }
     if (type & MEM_DECOMMIT) return ps5_vrange_decommit(addr, size) == 0;
@@ -864,8 +921,11 @@ uintptr_t hos_ps5_exe_base(void) {
 }
 
 /* ---- the end: the shell closes the title (exit() and _exit are a crash report) ---- */
+void hos_ps5_mic_end(void);   /* (host/ps5/hos_sdl_ps5.c: the microphone's port closed, its thread ended; HOS_PS5_MIC=1) */
 void hos_ps5_exit(int code) {
     fprintf(stderr, "[ps5] exit %d: asking the shell to close the title\n", code);
+    hos_ps5_trace("exit %d: the title asked the console to close it", code);
+    hos_ps5_mic_end();   /* (300 ms at most; nothing when the microphone was never opened) */
     fflush(NULL);
     (void)sceSystemServiceLoadExec("exit", NULL);
     for (;;) sceKernelUsleep(100000);
@@ -879,6 +939,7 @@ void hos_ps5_exit(int code) {
 static void notify_player(const char *text);
 void hos_ps5_restart(const char *why) {
     fprintf(stderr, "[ps5] restart: %s: the title starts again\n", why);
+    hos_ps5_mic_end();   /* (the microphone's port given back first: the start it makes opens its own) */
     fflush(NULL);
     /* (the start it makes knows itself by this file, which host/hos_main.c deletes: LoadExec's arguments do not reach it) */
     FILE *m = fopen("/app0/restarted.txt", "w");
@@ -1069,6 +1130,38 @@ __attribute__((constructor)) void hos_ps5_clock_init(void) {
     hos_ps5_ns0 = (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
     __atomic_store_n(&hos_ps5_tsc_mult, (uint64_t)(((unsigned __int128)1000000000ull << 32) / hz), __ATOMIC_RELEASE);
     fprintf(stderr, "[ps5] clock: the time stamp counter at %llu Hz\n", (unsigned long long)hz);
+}
+
+/* clock_gettime for the whole title: the monotonic clocks from the time stamp counter, as QueryPerformanceCounter above.
+   The kernel's is a system call here, about 3.4 us each on a PS5 Pro, and the renderer and the driver read the clock
+   per draw and per query: in Kokiri Forest (3,180 draws a frame) the replay thread spent 23% of its time in it, half
+   under std::chrono::steady_clock::now in temporal_note_skinned_draw (four reads a skinned draw, 250 of them a
+   frame) and half under RADV's vkGetQueryPoolResults (os_time_get_absolute_timeout, once a query read). Defined in the
+   executable, it is the one libc++ and the driver, linked in, call. The other clocks, and the first reads before the
+   counter's rate is known, are the kernel's (sceKernelClockGettime, the same function under its other name).
+   HOS_PS5_FAST_CLOCK=0: the kernel's for all, for an A/B. */
+int sceKernelClockGettime(int id, struct timespec *ts);
+static int ps5_fast_clock = 1;
+void hos_ps5_clock_env(void) {
+    const char *e = getenv("HOS_PS5_FAST_CLOCK");
+    if (e && *e == '0') __atomic_store_n(&ps5_fast_clock, 0, __ATOMIC_RELEASE);
+    fprintf(stderr, "[ps5] clock: clock_gettime's monotonic clocks %s (HOS_PS5_FAST_CLOCK)\n",
+            ps5_fast_clock ? "from the time stamp counter" : "from the kernel");
+}
+int clock_gettime(clockid_t id, struct timespec *ts) {
+    const uint64_t mult = __atomic_load_n(&hos_ps5_tsc_mult, __ATOMIC_ACQUIRE);
+    if (mult && ts && (id == CLOCK_MONOTONIC || id == CLOCK_MONOTONIC_PRECISE || id == CLOCK_MONOTONIC_FAST) &&
+        __atomic_load_n(&ps5_fast_clock, __ATOMIC_RELAXED)) {
+        const int64_t ns = hos_ps5_ns0 + (int64_t)(((unsigned __int128)(__builtin_ia32_rdtsc() - hos_ps5_tsc0) * mult) >> 32);
+        ts->tv_sec = ns / 1000000000LL;
+        ts->tv_nsec = ns % 1000000000LL;
+        return 0;
+    }
+    if (sceKernelClockGettime((int)id, ts) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
 }
 
 static void file_probe_at(const char *dir) {
@@ -1431,17 +1524,17 @@ static void notify_player(const char *text) {   /* (a notification on the consol
     snprintf(note.message, sizeof note.message, "%s", text);
     (void)sceKernelSendNotificationRequest(0, &note, sizeof note, 0);
 }
+void hos_ps5_notify(const char *text) { notify_player(text); }   /* (host/ps5/migrate_id.c) */
 static uint64_t floor_bytes(void) {
     const char *e = getenv("HOS_PS5_MEM_FLOOR_MB");
-    return (e && *e ? strtoull(e, NULL, 10) : 220) << 20;
+    return (e && *e ? strtoull(e, NULL, 10) : 192) << 20;
 }
 static const char *const trace_paths[2] = {"/data/homebrew/PPSA99198/logs/crash_trace.txt",
                                            "/data/longshot/PPSA99198/logs/crash_trace.txt"};
 static void ps5_write_crash_trace(const char *reason, uint64_t room_mb) {
     char buf[512];
-    uint64_t raw_key = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
-    int is_comp = (raw_key >> 63) ? 1 : 0;
-    uint64_t pkey = raw_key & ~(1ULL << 63);
+    uint64_t pkey = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+    int is_comp = __atomic_load_n(&g_last_draw_is_compute, __ATOMIC_RELAXED) ? 1 : 0;
     uint64_t gfx_key = __atomic_load_n(&g_last_gfx_key, __ATOMIC_RELAXED);
     uint64_t gfx_s0 = __atomic_load_n(&g_last_gfx_stage0, __ATOMIC_RELAXED);
     uint64_t gfx_s1 = __atomic_load_n(&g_last_gfx_stage1, __ATOMIC_RELAXED);
@@ -1494,7 +1587,8 @@ void hos_ps5_bug_report(const char *kind, const char *reason, const char *detail
     const char *asset_prefetch_scene_now(void);
     int hos_longshot_env_read(void);   /* (host/hos_main.c) */
     const char *scene = asset_prefetch_scene_now();
-    const uint64_t raw = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+    const uint64_t pkey = __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+    const int is_comp = __atomic_load_n(&g_last_draw_is_compute, __ATOMIC_RELAXED);
     snprintf(facts, sizeof facts,
              "Version: %s\nScene: %s\nFree memory: %llu MiB (the last the watchdog saw)\nFrames shown: %lld\n"
              "Last graphics program: %016llx (stages %016llx, %016llx)\nLast compute program: %016llx\n"
@@ -1506,7 +1600,7 @@ void hos_ps5_bug_report(const char *kind, const char *reason, const char *detail
              (unsigned long long)__atomic_load_n(&g_last_gfx_stage0, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&g_last_gfx_stage1, __ATOMIC_RELAXED),
              (unsigned long long)__atomic_load_n(&g_last_cs_key, __ATOMIC_RELAXED),
-             (unsigned long long)(raw & ~(1ull << 63)), (raw >> 63) ? "compute" : "graphics",
+             (unsigned long long)pkey, is_comp ? "compute" : "graphics",
              (unsigned long long)(floor_bytes() >> 20),
              hos_longshot_env_read() ? "read" : "not found (the PS5 profile's safe values were used)");
     if (hos_ps5_bug_report_write(title, kind ? kind : "crash", reason, detail, facts, made, sizeof made))
@@ -1624,9 +1718,41 @@ static void *memory_floor_watch(void *unused) {
             last_seen_p = cur_p;
             last_progress_ms = now_t;
             hang_logged = 0;
+        } else if (cur_p > 30 && hang_logged >= 1 && hang_logged <= 2 &&
+                   (now_t - last_progress_ms) >= (hang_logged == 1 ? 6000ULL : 15000ULL)) {
+            /* (longshot) the markers read again 6 and 15 s into the freeze: the same marker, the GPU stopped (a fault, a loop
+               that never ends); a later one, the GPU still working through something very long (a draw or dispatch with a
+               count far past what it should be) */
+            extern uint64_t rx_vk_gpu_running_program(char *line, size_t cap) __attribute__((weak));
+            static char again[256 + 24];
+            snprintf(again, 24, "[PS5-MARKERS +%2us]  ", hang_logged == 1 ? 6u : 15u);
+            const size_t at = strlen(again);
+            if (rx_vk_gpu_running_program) rx_vk_gpu_running_program(again + at, sizeof again - at);
+            if (again[at]) {
+                hos_ps5_trace_note(again);
+                hos_log("[ps5] GPU freeze, later: %s", again);
+            }
+            hang_logged++;
         } else if (cur_p > 30 && !hang_logged && (now_t - last_progress_ms) >= 2000ULL) {
             hang_logged = 1;
             ps5_write_crash_trace("GPU_FREEZE_2S", room >> 20);
+            {   /* (the Debug tab's GPU freeze shader on: the program it stopped on left out from now on, gpu/vk/vk_menu.cpp) */
+                extern int rx_vk_gpu_freeze_caught(uint64_t key) __attribute__((weak));
+                extern uint64_t rx_vk_gpu_running_program(char *line, size_t cap) __attribute__((weak));
+                /* (with the buffer markers, RX_VK_CHECKPOINTS=1: the program the GPU runs, not the one the CPU recorded
+                   last, which is often a frame ahead: gpu/vk/vk_draw.cpp) */
+                static char marks[256 + 16];
+                const uint64_t running = rx_vk_gpu_running_program ? rx_vk_gpu_running_program(marks + 16, sizeof marks - 16) : 0;
+                if (marks[16]) {
+                    memcpy(marks, "[PS5-MARKERS]   ", 16);
+                    hos_ps5_trace_note(marks);
+                    hos_log("[ps5] GPU freeze: %s", marks + 16);
+                }
+                const uint64_t key = running ? running : __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);
+                if (rx_vk_gpu_freeze_caught && rx_vk_gpu_freeze_caught(key))
+                    hos_log("[ps5] GPU freeze: program %016llx left out from now on (the Debug tab's GPU freeze shader is on)",
+                            (unsigned long long)key);
+            }
             hos_ps5_bug_report("freeze", "GPU_FREEZE_2S", "no frame for 2 s (the GPU stopped, or the game waits on it)");
             /* (and what the last watched dispatch was given, when the probe watches a program: RX_VK_PROBE_PROG, or the
                program of the last freeze; gpu/vk/vk_draw.cpp probe_dispatch) */
@@ -1636,7 +1762,6 @@ static void *memory_floor_watch(void *unused) {
         }
         zone_boost_update_mem(room >> 20, floor >> 20);
         if (room < floor) {
-            ps5_write_crash_trace("MEMORY_FLOOR_EXIT", room >> 20);
             int64_t at = 0;
             size_t largest = 0;
             sceKernelAvailableDirectMemorySize(0, sceKernelGetDirectMemorySize(), 0x10000, &at, &largest);
@@ -1650,6 +1775,12 @@ static void *memory_floor_watch(void *unused) {
                     (unsigned long long)(floor >> 20), (unsigned long long)(sceKernelGetDirectMemorySize() >> 20),
                     (unsigned long long)(committed_bytes >> 20), (unsigned long long)(heap.mapped_bytes >> 20),
                     (unsigned long long)(__atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) >> 20));
+            hos_ps5_trace("memory floor: %llu MiB of direct memory free (largest piece %llu MiB, %llu pieces), under the floor "
+                          "of %llu MiB: the title closes itself (guest pages %llu MiB, heap %llu MiB, the driver's buffers %llu MiB)",
+                          (unsigned long long)(room >> 20), (unsigned long long)(largest >> 20), (unsigned long long)pieces,
+                          (unsigned long long)(floor >> 20), (unsigned long long)(committed_bytes >> 20),
+                          (unsigned long long)(heap.mapped_bytes >> 20),
+                          (unsigned long long)(__atomic_load_n(&radv_ps5_allocated_bytes, __ATOMIC_RELAXED) >> 20));
             /* (after the breakdown: the report's log.txt then has it) */
             hos_ps5_bug_report("crash", "MEMORY_FLOOR_EXIT", "the title closed itself: the console was running out of memory");
             {   /* (what the first start's pipeline build has under way, if it is building: gpu/vk/vk_draw.cpp) */
@@ -1673,13 +1804,14 @@ static void *memory_floor_watch(void *unused) {
             mem_write("floor", room, started_ms);
             hos_ps5_exit(3);
         }
-        sceKernelUsleep(room < floor + (1600ull << 20) ? 15000 : 150000);
+        sceKernelUsleep(room < (1ull << 30) ? 25000 : 250000);
     }
     return NULL;
 }
 /* (host/hos_main.c: after longshot_env.txt is read, which may set the floor) */
 void hos_ps5_memory_floor_start(void) {
     asset_prefetch_on_zone(mem_on_zone);
+    hos_ps5_trace_start();   /* (its own switch, HOS_PS5_TRACE; before the floor's: the trace is there with the floor off too) */
     if (!floor_bytes()) {
         fprintf(stderr, "[ps5] memory floor: off (HOS_PS5_MEM_FLOOR_MB=0)\n");
         return;

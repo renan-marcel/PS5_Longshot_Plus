@@ -1,9 +1,10 @@
-"""Game-free: the scene is known on the PS5 (host/hos_main.c, host/scene_poll.h, host/ps5/asset_prefetch.c).
+"""Game-free: the scene is known on the PS5 (game/oot_tools.c, host/scene_poll.h, host/ps5/asset_prefetch.c).
 
 The Sequence_CurrentBanc read lived in the Windows/Linux debug tools only, so on the PS5 a break's report said "Scene: not
 known yet" and the prefetch never saw a scene change. Now:
 
-- the game-data readers (oot_singleton, oot_gamedata_string) are compiled for every target, outside the debug tools;
+- the scene's name is read with game_flag_text (game/flags.h: GameDataMgr's Sequence_CurrentBanc), outside the debug
+  tools, so the console reads it too;
 - on the PS5 the player's hook polls the scene every 500 ms (host/scene_poll.h) and tells the prefetch on a change, once;
 - an empty or unchanged name is no change; the poll's clock lets one read through per 500 ms;
 - before the first scene is known, the prefetch's scene is the one whose parameters were last opened.
@@ -75,18 +76,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cc", default="gcc")
     a = ap.parse_args()
-    hm = (ROOT / "host" / "hos_main.c").read_text(encoding="utf-8")
-    spans = guarded_spans(hm)
-    for marker in ("static uint64_t oot_singleton(Ctx *c, uint64_t slot) {",
-                   "static int oot_gamedata_string(Ctx *c, uint32_t hash, char *buf, size_t size) {"):
-        at = hm.index(marker)
-        need(not any(s <= at < e for s, e in spans), marker.split("(")[0] + " is compiled for the PS5 (outside the debug tools)")
-    lift = block(hm, "void hos_oot_lift_player(Ctx *c, uint64_t actor) {")
+    tools = (ROOT / "game" / "oot_tools.c").read_text(encoding="utf-8")
+    poll_at = tools.index("static void hos_ps5_scene_poll(void) {")
+    need(not any(s <= poll_at < e for s, e in guarded_spans(tools)), "the PS5's scene poll is inside the debug tools' block")
+    lift = block(tools, "void hos_oot_lift_player(Ctx *c, uint64_t actor) {")
     ps5 = lift[lift.index("#else"):]
-    need("hos_ps5_scene_poll(c);" in ps5, "on the PS5 the player's hook polls the scene")
-    poll = block(hm, "static void hos_ps5_scene_poll(Ctx *c) {")
+    need("#ifdef __PROSPERO__" in ps5 and "hos_ps5_scene_poll();" in ps5, "on the PS5 the player's hook polls the scene")
+    poll = block(tools, "static void hos_ps5_scene_poll(void) {")
     need("scene_poll_due(" in poll and "scene_poll_changed(" in poll and "asset_prefetch_scene(" in poll and
-         '"map: %s"' in poll, "the poll reads at most every 500 ms and tells the prefetch, and the log, of a change")
+         '"map: %s"' in poll and "game_flag_text(game_flags_mgr(), 0x1d6189dau," in poll,
+         "the poll reads Sequence_CurrentBanc at most every 500 ms and tells the prefetch, and the log, of a change")
     ap_src = (ROOT / "host" / "ps5" / "asset_prefetch.c").read_text(encoding="utf-8")
     now = block(ap_src, "const char *asset_prefetch_scene_now(void) {")
     need("scene_now[0] ? scene_now : scene_loading" in now, "before the first scene, the one being loaded is the scene")

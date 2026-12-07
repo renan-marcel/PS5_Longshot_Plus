@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, QF
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PIPELINE = os.environ.get("LONGSHOT_PS5_PIPELINE", os.path.join(HERE, "pipeline.py"))
-STEPS = ["Reading the game's program", "Translating it to C", "Compiling for the console", "Linking", "Making the title folder",
+STEPS = ["Reading the game's program", "Translating the game's code", "Compiling for the console", "Linking", "Making the title folder",
          "Listing the game's shaders", "Extracting the game's data", "Downloading the amiibo"]
 ABOUT = {
     1: "A few seconds.",
@@ -20,7 +20,7 @@ ABOUT = {
     3: "The long step: 30 to 60 minutes on a 6-core PC; 1 to 2 hours with Memory to use at 2 or 3 GB.",
     4: "Under a minute.",
     5: "A few seconds.",
-    6: "A few seconds.",
+    6: "A minute or two.",
     7: "10 to 40 minutes: every game file (about 26 GB) into the title folder: 53 packs in Data/ and Data.idx (loose files "
        "with Game data as a folder). Wants that much free on its drive.",
     8: "Only with Download amiibo: about 151 MB downloaded once (kept for the next build), 42 MB in the title folder. A few "

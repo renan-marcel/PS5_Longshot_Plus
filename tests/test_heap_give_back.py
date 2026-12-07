@@ -1,5 +1,5 @@
 """The pages under what OoT's heaps free, measured and given back (HOS_PS5_HEAP_GIVE_BACK: host/heap_give_back.h,
-host/oot_heap_give_back.c, gpu/vk/vk_memory.cpp memory_guest_discard, nx2/oot_patches.py patch_heap_free). Game-free:
+host/oot_heap_give_back.c, gpu/vk/vk_memory.cpp memory_guest_discard, the hook site heap.free: game/sites/, game/sites.def, game/oot_sites.c). Game-free:
 
 - the rules (host/heap_give_back.h, as it is): a block with no padding ([P - 8] its size) and one with padding ([P - 8]
   B | 1), each found; a pointer outside the heap, a link below it or past P, a padding that disagrees with the link, another
@@ -15,12 +15,12 @@ host/oot_heap_give_back.c, gpu/vk/vk_memory.cpp memory_guest_discard, nx2/oot_pa
 - the renderer's split (memory_guest_discard, cut from vk_memory.cpp): a range less every kind of import and every pool the
   game registered, a span's partly covered unit left out whole, overlapping and wider spans, ranges not in whole units
   refused; pools_mu and bg_mu both held while each run is handed out;
-- nx2/oot_patches.py puts the call first in f_803b44e0, with no return (the free always runs), once, the supported build only.
+- the heap.free site calls it in f_803b44e0 (sead::ExpHeap::free) before the free, on the supported build only, and its
+  callback returns 0 (the free always runs).
 
 python -I -B tests/test_heap_give_back.py [--cc gcc] [--cxx g++]
 """
 import argparse
-import inspect
 import os
 import shutil
 import subprocess
@@ -31,9 +31,7 @@ from pathlib import Path
 RUN_ALL_ARGS = ["--cc", "{cc}", "--cxx", "{cxx}"]
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "nx2"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # (python -I leaves the check's own folder off the path)
-import oot_patches  # noqa: E402
 from srccut import block  # noqa: E402
 
 # ---- 1. the rules, alone ----
@@ -170,6 +168,7 @@ static uint64_t pay_lo[32], pay_hi[32];
 static int npay;
 #define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s (line %d)\n", what, __LINE__); fails++; } } while (0)
 int hos_ps5_unit_backed(uintptr_t host) { const uint64_t g = host - (uintptr_t)mem; return g < MEM_SIZE && backed[g / UNIT]; }
+_Thread_local const char *hos_ps5_decommit_why;   /* (host/ps5/win32_ps5.c: the caller's name for HOS_PS5_DECOMMIT_WATCH) */
 int hos_ps5_decommit(void *addr, size_t size) {
     const uint64_t lo = (uint64_t)((unsigned char *)addr - mem), hi = lo + size;
     decommits++;
@@ -301,11 +300,14 @@ int main(int argc, char **argv) {
 }
 '''
 
+# ---- 2. the hook site as the lift places it: heap.free's callback (cut from game/oot_sites.c) called before the free ----
 LIFTED = '''#include "a64.h"
+void hos_oot_heap_free(Ctx *c);
+@CALLBACK@
 int frees;
 void f_803b44e0(Ctx *__restrict A64_NOESC c) {
+    if (hos_site_heap_free(c)) return;   /* (heap.free, an event: the free runs after it) */
     frees++;
-    (void)c;
 }
 void f_803b4400(Ctx *__restrict A64_NOESC c) {
     (void)c;
@@ -375,18 +377,22 @@ def main():
     p.add_argument("--cxx", default="g++")
     a = p.parse_args()
 
-    # the patch: first in f_803b44e0, no return, once, the supported build only
-    out = oot_patches.patch_heap_free(LIFTED)
-    head = oot_patches.HEAP_FREE_HEAD
-    assert out.count(head + oot_patches.HEAP_FREE_CALL) == 1, "the hook is not the first line of f_803b44e0"
-    assert "return" not in oot_patches.HEAP_FREE_CALL, "the hook can skip the game's free"
-    assert out.count("void hos_oot_heap_free(Ctx *c);\n") == 1 and out.count("hos_oot_heap_free(c)") == 1
-    assert "void f_803b4400(Ctx *__restrict A64_NOESC c) {\n    (void)c;" in out, "another function was changed"
-    assert oot_patches.patch_heap_free(out) == out, "a second run changed the text"
-    assert oot_patches.patch_heap_free("void f_80000000(Ctx *c) {}\n") is None
-    assert "patch_heap_free(out) if protect_hearts else" in inspect.getsource(oot_patches.patch_file), \
-        "the hook is made on builds other than the supported one"
-    print("PASS: nx2/oot_patches.py: the hook first in f_803b44e0, no return, once, the supported build only")
+    # the hook site: sead::ExpHeap::free calls hos_oot_heap_free before it frees, the free always runs after it
+    sites = (ROOT / "game" / "sites" / "sites.toml").read_text(encoding="utf-8")
+    site = sites[sites.index('name = "heap.free"'):]
+    site = site[:site.find("[[site]]") if "[[site]]" in site else len(site)]
+    assert 'shape = "event"' in site, "heap.free is not an event (one that cannot skip the game's free)"
+    builds = [d for d in (ROOT / "game" / "sites").iterdir() if (d / "locations.toml").exists()]
+    placed = [d.name for d in builds if 'name = "heap.free"' in (d / "locations.toml").read_text(encoding="utf-8")]
+    assert placed == ["e0f3ccfaf50065ae4ea01eb5aeb13b1a45da3348"], "heap.free is placed on builds other than the supported one: %r" % placed
+    loc = (ROOT / "game" / "sites" / placed[0] / "locations.toml").read_text(encoding="utf-8")
+    loc = loc[loc.index('name = "heap.free"'):]
+    assert 'function = "f_803b44e0"' in loc[:loc.find("[[") if "[[" in loc else len(loc)], "heap.free is not in f_803b44e0"
+    sites_def = (ROOT / "game" / "sites.def").read_text(encoding="utf-8")
+    assert sites_def.count('HOS_SITE_ENGINE(heap_free, "heap.free", hos_site_heap_free)') == 1, "game/sites.def has no heap.free"
+    cb = block((ROOT / "game" / "oot_sites.c").read_text(encoding="utf-8"), "int hos_site_heap_free(Ctx *A64_NOESC c) {")
+    assert "hos_oot_heap_free(c);" in cb and "return 0;" in cb and cb.count("return") == 1, "the callback can skip the game's free"
+    print("PASS: the heap.free site: hos_oot_heap_free before sead::ExpHeap::free, which always runs, the supported build only")
 
     cc, cxx = shutil.which(a.cc) or shutil.which("gcc") or shutil.which("clang"), shutil.which(a.cxx) or shutil.which("g++")
     if not cc or not cxx:
@@ -411,7 +417,8 @@ def main():
         (d / "hos.h").write_text(HOS_H, encoding="utf-8")
         (d / "a64.h").write_text('#include "hos.h"\n', encoding="utf-8")
         (d / "fixture.c").write_text(FIXTURE, encoding="utf-8")
-        (d / "lifted.c").write_text(out, encoding="utf-8")
+        callback = block((ROOT / "game" / "oot_sites.c").read_text(encoding="utf-8"), "int hos_site_heap_free(Ctx *A64_NOESC c) {")
+        (d / "lifted.c").write_text(LIFTED.replace("@CALLBACK@", callback), encoding="utf-8")
         for name in ("oot_heap_give_back.c", "heap_give_back.h"):   # (beside the stand-in hos.h: quotes look there first)
             (d / name).write_text((ROOT / "host" / name).read_text(encoding="utf-8"), encoding="utf-8")
         exe = d / exe_name

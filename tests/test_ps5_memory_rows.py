@@ -10,18 +10,23 @@ def need(cond, what):
 
 
 def main():
-    menu = (ROOT / "gpu/vk/vk_menu.cpp").read_text(encoding="utf-8")
-    need('{TAB_GRAPHICS, "Texture scale", &opts.ps5_texture_scale, 0, 200, 25, tx_ps5_texture_scale,' in menu, "the Texture scale row")
-    need('{TAB_GRAPHICS, "Memory margin", &opts.ps5_memory, 0, 2, 1, tx_ps5_memory,' in menu, "the Memory margin row")
-    for name, restart in (("Texture scale", "true"), ("Memory margin", "false")):
-        row = menu[menu.index('{TAB_GRAPHICS, "%s"' % name):]
-        row = row[:row.index("},") + 2]
-        need(row.endswith("nullptr, %s, true}," % restart), "%s: restart policy, off the preset" % name)
-    shown = menu[menu.index("bool row_shown(int i) {"):]
+    module = (ROOT / "gpu/vk/menu/ps5_memory.cpp").read_text(encoding="utf-8")
+    need('menu::tab("graphics")' in module, "the rows are not on the Graphics tab")
+    for key, name, value in (("texture_scale", "Texture scale", "ps5_texture_scale"), ("memory_margin", "Memory margin", "ps5_memory")):
+        at = module.index('.key = "%s"' % key)
+        end = module.find(".key = ", at + 1)
+        row = module[at:end if end > 0 else len(module)]
+        limits = ".lo = 0, .hi = 200, .step = 25" if key == "texture_scale" else ".lo = 0, .hi = 2,"
+        need('.label = "%s"' % name in row and ".value = &opts.%s," % value in row and limits in row,
+             "the %s row" % name)
+        need(".preset_exempt = true" in row and (".restart = true" in row) == (key == "texture_scale"), "%s: restart policy, off the preset" % name)
+        need(".shown = on_ps5" in row, "%s: PS5 only" % name)
+    shown = module[module.index("bool on_ps5() {"):]
     shown = shown[:shown.index("\n}\n")]
-    need("#ifdef __PROSPERO__" in shown and "v != &opts.ps5_texture_scale && v != &opts.ps5_memory;" in shown, "PS5 only")
+    need("#ifdef __PROSPERO__" in shown and "return true;" in shown and "return false;" in shown, "PS5 only")
     header = (ROOT / "gpu/vk/vk_menu.h").read_text(encoding="utf-8")
     need("int ps5_texture_scale = 100;" in header and "int ps5_memory = 0;" in header, "Original and Standard by default")
+    menu = (ROOT / "gpu/vk/vk_menu.cpp").read_text(encoding="utf-8")
     tex = (ROOT / "gpu/vk/vk_texture.cpp").read_text(encoding="utf-8")
     need('mine |= key == "texture_size";' in menu, "retire the old index when the new settings are saved")
     need("active_texture_scale = opts.ps5_texture_scale;" in menu and

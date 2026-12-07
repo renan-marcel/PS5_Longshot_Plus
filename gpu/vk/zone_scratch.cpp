@@ -2,6 +2,7 @@
 
 #include "compat/longshot_env.h"
 #include "vk_internal.h"
+#include "vk_new.h"
 #include "zone_boost.h"
 
 #if !defined(_WIN32)
@@ -12,6 +13,8 @@
 #include <atomic>
 #include <new>
 #include <pthread.h>
+#include <cstdlib>
+#include <cstring>
 #endif
 
 namespace mkwvk {
@@ -27,6 +30,21 @@ namespace {
 constexpr std::size_t kThreadArenaReserveBytes = 64ull * 1024 * 1024;
 constexpr std::size_t kThreadArenaChunkBytes = 2ull * 1024 * 1024;
 constexpr std::size_t kThreadArenaKeepWarmBytes = 4ull * 1024 * 1024;
+
+/// LONGSHOT_ZONE_SCRATCH_KEEP_MB=<n>: what each thread's arena keeps at a zone change rather than giving back to the
+/// console (default 4); "all" (or a value past the reservation): nothing is given back
+std::size_t keep_warm_bytes() noexcept {
+    static const std::size_t keep = [] {
+        const char* e = getenv("LONGSHOT_ZONE_SCRATCH_KEEP_MB");
+        if (!e || !*e) return kThreadArenaKeepWarmBytes;
+        if (!strcmp(e, "all")) return kThreadArenaReserveBytes;
+        char* end = nullptr;
+        const long long mb = strtoll(e, &end, 10);
+        if (end == e || mb < 0) return kThreadArenaKeepWarmBytes;
+        return std::min<std::size_t>((std::size_t)mb << 20, kThreadArenaReserveBytes);
+    }();
+    return keep;
+}
 
 struct ArenaNode {
     std::atomic<std::size_t> peak{0};
@@ -75,7 +93,11 @@ struct ThreadScratch {
             return false;
         }
 
-        auto* n = new (std::nothrow) ArenaNode();
+        ArenaNode* n;
+        {
+            const NewNothrow nothrow;   // (a refusal: no registry node, the arena still this thread's; not the new_handler's wait and stop)
+            n = new (std::nothrow) ArenaNode();
+        }
         if (n) {
             pthread_mutex_lock(&g_registry_mu);
             n->next = g_registry_head;
@@ -95,7 +117,7 @@ struct ThreadScratch {
         if (epoch == local_epoch) return;
         const uint64_t safe_val = g_gpu_safe_val.load(std::memory_order_acquire);
         if (completed_val < safe_val) return;
-        if (arena.reset_and_decommit(kThreadArenaKeepWarmBytes)) {
+        if (arena.reset_and_decommit(keep_warm_bytes())) {
             local_epoch = epoch;
         }
         if (node) {

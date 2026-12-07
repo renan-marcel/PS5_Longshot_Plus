@@ -18,14 +18,18 @@
 # is the builder's now (ps5/builder/pipeline.py), on the player's PC.
 set -euo pipefail
 
-MESA_REV=0f86253f674c425052948eb3cb116c81e646a734
+MESA_REV=1c38fdd3df432de57b0f8874c2209edc4eac7d08
 MESA_REPO=https://github.com/renan-marcel/PS5_Mesa.git
 SDK_REV=27d76d74f3c83b65092b4d2ed3b2374a95af5c3b
 SDK_REPO=https://github.com/renan-marcel/PS5_PayloadSDK.git
 MIHAWKGEN_REV=c57232a9f16bcb6df5fe07c9bb631518f2b1cc0e
 # (the headers gpu/vk is compiled with: scripts/linux/deps.sh's pins, which ps5/build.py names)
 VK_HEADERS=v1.4.345 SPIRV_HEADERS=vulkan-sdk-1.4.341.0 VMA=v3.3.0
-PYTHON_PACKAGES=(lz4 numpy capstone "unicorn>=2.1,<2.2" zstandard pillow meson ninja mako pyyaml packaging)
+# (Cargo.toml's rust-version)
+RUST_VERSION=1.99
+# (RADV's build; the translation is upstream's builder now, Rust. zstandard and pillow: the builder's own data and amiibo
+# steps, ps5/builder/game_data.py and amiibo.py)
+PYTHON_PACKAGES=(meson ninja mako pyyaml packaging zstandard pillow)
 APT_PACKAGES="git curl wget unzip xz-utils rsync make nasm pkg-config bison flex file ca-certificates python3 python3-venv \
 clang lld llvm llvm-dev libclang-rt-18-dev libclang-dev libclang-cpp-dev libclc-18-dev libllvmspirvlib-18-dev spirv-tools glslang-tools \
 zlib1g-dev libzstd-dev g++"
@@ -63,7 +67,7 @@ cd "$root"
 # WSL cannot read a Windows worktree's .git pointer; version.py falls back to Git for Windows in that case.
 if [[ -z ${LONGSHOT_VERSION:-} || $LONGSHOT_VERSION == unknown ]]; then
     unset LONGSHOT_VERSION
-    LONGSHOT_VERSION=$(python3 -I nx2/version.py --release) || die "cannot determine Longshot's version from this checkout"
+    LONGSHOT_VERSION=$(python3 -I ps5/pylib/version.py --release) || die "cannot determine Longshot's version from this checkout"
 fi
 [[ -n $LONGSHOT_VERSION && $LONGSHOT_VERSION != unknown ]] || die "cannot determine Longshot's version from this checkout"
 export LONGSHOT_VERSION
@@ -78,12 +82,13 @@ run() {   # log-name command...: quiet while it works, the end of its log when i
 step "this PC"
 missing=()
 for command in git curl wget unzip tar xz rsync make nasm pkg-config bison flex python3 clang clang++ llvm-ar \
-        glslangValidator flock sha256sum; do
+        glslangValidator flock sha256sum cargo; do
     command -v "$command" > /dev/null || missing+=("$command")
 done
 if (( ${#missing[@]} )); then
     note "not found: ${missing[*]}"
     note "on Ubuntu or Debian: sudo bash ${BASH_SOURCE[0]} --install-packages"
+    note "cargo: Rust, from https://rustup.rs (version $RUST_VERSION: rustup installs it below when it is there), with the rust-src component"
     exit 1
 fi
 clang_major=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -1)
@@ -138,6 +143,15 @@ sdk_pin=$(sed -n 's/^sdk_revision=//p' "$vulkan/tools/setup-native-dependencies.
 if [[ $(cat "$vulkan/.deps/native/ps5-payload-sdk/.ps5-sdk-revision" 2> /dev/null) == "$sdk_pin" ]]; then
     note "there already"
 else
+    # (zlib.net, where that script fetches zlib, gave a runner something else (2026-11-29): the same archive from zlib's
+    # releases is put where the script looks first; it checks the archive's hash itself, and fetches again otherwise)
+    zlib_version=$(sed -n 's/^zlib_version="\(.*\)"$/\1/p' "$vulkan/tools/setup-native-dependencies.sh")
+    zlib_archive="$vulkan/.deps/native/zlib/zlib-$zlib_version.tar.gz"
+    if [[ -n $zlib_version && ! -f $zlib_archive ]]; then
+        mkdir -p "$(dirname "$zlib_archive")"
+        curl -fsSL --retry 3 "https://github.com/madler/zlib/releases/download/v$zlib_version/zlib-$zlib_version.tar.gz" \
+            -o "$zlib_archive" || rm -f -- "$zlib_archive"
+    fi
     (cd "$vulkan" && run vulkan-sdk bash tools/setup-native-dependencies.sh)
 fi
 
@@ -190,8 +204,16 @@ step "FFmpeg and zstd for the console (the game's movies, and the game file's co
 run ffmpeg bash ps5/tools/build-ffmpeg.sh
 run zstd bash ps5/tools/build-zstd.sh
 
-step "the lifter's helper library (third_party/a64-kit)"
-run a64emit "$python" -I third_party/a64-kit/lift/build_emit.py
+step "the game's Rust for the console, and the translator for this PC (cargo; 5 to 15 minutes the first time)"
+# (the Rust the workspace asks for, with the standard library's sources: build-rust.sh builds that library for the console.
+# With rustup there it is installed and chosen here; without it, the cargo found is used as it is)
+if command -v rustup > /dev/null; then
+    run rust-toolchain rustup toolchain install "$RUST_VERSION" --profile minimal --component rust-src
+    export RUSTUP_TOOLCHAIN=$RUST_VERSION
+fi
+run rust-console bash ps5/tools/build-rust.sh
+run rust-builder cargo build --release -p longshot-builder
+[[ -x $root/target/release/longshot-builder ]] || die "cargo did not leave target/release/longshot-builder"
 
 step "the runtime and the renderer, compiled for the console (10 to 20 minutes the first time)"
 [[ -n $jobs ]] || jobs=$(awk -v cores="$(nproc)" '/MemTotal/ { m = int($2 / 1572864); c = cores; j = c < m ? c : m; print j < 1 ? 1 : j }' /proc/meminfo)

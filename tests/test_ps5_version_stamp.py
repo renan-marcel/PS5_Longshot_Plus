@@ -10,7 +10,7 @@ import tempfile
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "nx2"))
+sys.path.insert(0, os.path.join(ROOT, "ps5", "pylib"))
 import version  # noqa: E402
 
 

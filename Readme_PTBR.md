@@ -35,7 +35,7 @@ Nintendo Switch 2, com um **builder** para Windows, Linux e macOS.
 
 ## Como funciona
 
-1. O builder lê o programa ARM64 do jogo no seu `.nup` e o traduz para C (`nx2/lift.py`).
+1. O builder lê o programa ARM64 do jogo no seu `.nup` e o traduz para LLVM IR (`longshot-builder`, em Rust).
 2. Esse C é compilado para o PS5 (`x86_64-sie-ps5`) e ligado ao runtime do Longshot (`host/`), que faz o papel do
    sistema do Switch, e ao renderizador Vulkan (`gpu/vk/`), que reproduz os gráficos NVN2 do jogo no RADV, o driver
    Vulkan do Mesa para GPUs AMD, portado para o PS5 (`PS5_Vulkan`).
@@ -50,8 +50,8 @@ Mais detalhes: [docs/architecture-overview.md](docs/architecture-overview.md), [
 ## Novidades da v0.3.40-plus
 
 - **Mods em `.zip` e aba Mods.** Mods de RomFS podem ser pastas ou arquivos `.zip` (Store ou Deflate). Cada ZIP é
-  verificado, extraído uma vez para `mod_cache/` e reaproveitado enquanto não mudar. A aba **Mods** do menu liga ou
-  desliga cada um, e a escolha fica salva em `longshot_mods.ini`.
+  verificado, extraído uma vez para `modcache/` e reaproveitado enquanto não mudar. A aba **Mods** do menu reordena e
+  liga ou desliga cada um, salvando as escolhas em `mods.json`.
 - **Microfone do DualSense.** Capturado no console (com ganho de +6 dB) para a dica da ocarina e o medidor de nível do
   menu.
 - **Amiibo virtual.** As chamadas `nn::nfp` do jogo são respondidas por um núcleo de amiibo embutido. O builder pode
@@ -192,7 +192,7 @@ Abas: **Graphics**, **Audio**, **Gameplay**, **Controls**, **Amiibo**, **Debug**
 | Microphone (Audio) | O microfone do DualSense, com medidor de nível |
 | Show clock, gráfico de memória (Gameplay) | Sobreposições opcionais |
 | Game language (Gameplay) | *Follow the console* ou um idioma fixo; vale após reiniciar |
-| GPU freeze shader, Shader probe (Debug) | Identificam e pulam um shader que travou a GPU |
+| GPU freeze shader, Shader probe (Debug) | Liga/desliga: pula um shader novo na sessão que travou a GPU, salvo no travamento |
 
 As configurações ficam em `longshot_options.ini`; apague-o para voltar ao padrão. DLSS, XeSS, Reflex, Anti-Lag,
 V-Sync, as linhas de teclado e mouse e o Discord não se aplicam ao console.
@@ -213,18 +213,18 @@ A vibração funciona. Os sensores de movimento e a superfície do touch pad nã
 ## Mods
 
 Copie mods de RomFS para `/data/homebrew/PPSA99198/mods/`, como pasta (`mods/<nome>/romfs/...`) ou `.zip` (com
-`romfs/...` ou `<nome>/romfs/...` dentro). Na aba **Mods** do menu, ligue ou desligue cada um; reinicie o jogo para
-aplicar.
+`romfs/...` ou `<nome>/romfs/...` dentro). Na aba **Mods** do menu, reordene ou ligue e desligue cada um (salvo em
+`mods.json`); reinicie o jogo para aplicar.
 
-- Um ZIP novo começa **Desativado**. Mods em pasta começam ativados, a menos que o nome comece com `-` ou `_`.
-- Quando dois mods têm o mesmo arquivo, vence aquele cujo caminho vem por último na ordem (`01-...`, `02-...` definem
-  a ordem).
-- Só mods de RomFS são carregados. Patches de ExeFS (`.pchtxt`, `.ips`) aparecem como **Incompatível**: o código do
-  jogo é compilado antecipadamente.
-- Um arquivo de mod maior que o original precisa de espaço na tabela de tamanhos de recursos do jogo.
-- ZIPs ativos são extraídos para `mod_cache/`; essa pasta pode ser apagada com o jogo fechado.
+- Mods em pasta e em `.zip` começam ativados, a menos que o nome comece com `-` ou `_`.
+- Quando dois mods têm o mesmo arquivo, vence o que estiver mais abaixo na aba **Mods** (sem `mods.json`, vale a ordem
+  alfabética pelo nome: `01-...`, `02-...`).
+- Em tempo de execução só mods de RomFS são carregados. Patches de ExeFS (`.pchtxt`, `.ips`) são aplicados no build.
+- Tabelas de tamanho de recursos de mods e arquivos maiores que os originais são mesclados automaticamente em
+  `modcache/rsizetable.zs`.
+- ZIPs ativos são extraídos para `modcache/zips/`; a pasta `modcache/` pode ser apagada com o jogo fechado.
 
-Regras completas, limites e o formato dos arquivos: [docs/mods.md](docs/mods.md).
+Regras completas, limites e o formato dos arquivos: [docs/dev/reference/mods.md](docs/dev/reference/mods.md).
 
 ---
 
@@ -258,10 +258,10 @@ Mais: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 ├── Data/, Data.idx             os dados do jogo: 53 pacotes e o índice (copie Data.idx por último)
 ├── longshot_env.txt            as configurações do perfil de console
 ├── longshot_options.ini        suas configurações do menu
-├── longshot_mods.ini           suas escolhas de mods
+├── mods.json                   a ordem e ativação dos seus mods
 ├── language.txt                o idioma escolhido no menu
 ├── user/                       SEUS SAVES: faça backup
-├── mods/, mod_cache/           seus mods e os ZIPs extraídos
+├── mods/, modcache/            seus mods, ZIPs extraídos e tabela de tamanhos mesclada
 ├── amiibo/                     o catálogo de amiibo, se baixado
 ├── fsr4/lite/                  arquivos opcionais do FSR 4
 ├── cache/, radv-shader-cache/  shaders criados durante o jogo (podem ser apagados)
@@ -272,7 +272,7 @@ Mais: [docs/PS5_FSR4.md](docs/PS5_FSR4.md).
 
 ## Atualização e saves
 
-1. Faça backup de `user/`, `longshot_options.ini` e `longshot_mods.ini` do console por FTP.
+1. Faça backup de `user/`, `longshot_options.ini` e `mods.json` do console por FTP.
 2. Monte de novo com o builder novo (na mesma pasta, para que `longshot-ps5-work` deixe o build mais curto).
 3. Copie a nova `PPSA99198` por cima da que está no console. Saves e configurações são mantidos.
 
@@ -283,8 +283,11 @@ Depois de uma atualização que muda o renderizador, apagar `cache/` e `radv-sha
 ## Problemas conhecidos
 
 - **Monster Coliseum**: um compute shader (`53fcaee4dc45c6ee`) pode travar a GPU. O builder deixa de fora os shaders
-  conhecidos por travar (o que eles desenham fica faltando). Depois de um travamento, **Debug → GPU freeze shader**
-  mostra o shader e **Skip** o deixa de fora dali em diante.
+  conhecidos por travar (o que eles desenham fica faltando). Com **Debug → GPU freeze shader** ligado (o padrão),
+  um shader em que a GPU trava fica de fora dali em diante e entra na lista do `longshot_options.ini` no próprio
+  travamento, então a próxima inicialização passa por ali. Só um shader novo naquela sessão (desenhado pela primeira vez
+  nos últimos 600 frames) fica de fora: um que já rodava há muito tempo sem travar pode ser um que a imagem toda precisa,
+  e pulá-lo deixa a tela preta.
 - **Memória no PS5 base**: em sessões longas com muitas trocas de área, o título pode fechar de propósito quando a
   memória livre fica baixa, para proteger seu save. Inicie de novo pela tela inicial. Salvar antes de trocar de área e
   usar 1280x720 ajuda.
@@ -309,7 +312,7 @@ Depois de uma atualização que muda o renderizador, apagar `cache/` e `radv-sha
 
 ## Para desenvolvedores
 
-- Guia de desenvolvimento: [docs/development.md](docs/development.md). Port para PS5: [docs/PS5.md](docs/PS5.md) e
+- Guia de desenvolvimento: [docs/dev/README.md](docs/dev/README.md). Port para PS5: [docs/PS5.md](docs/PS5.md) e
   [ps5/README.md](ps5/README.md).
 - O kit (tudo do título que não é o jogo) é montado por `ps5/builder/build_kit.sh`; os pacotes por
   `ps5/builder/package.py`. O workflow **Builder release** monta e anexa os pacotes quando uma release é publicada.

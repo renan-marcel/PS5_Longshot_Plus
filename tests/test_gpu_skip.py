@@ -6,19 +6,33 @@
   program 53fcaee4dc45c6ee in a cutscene (its last freeze, the restarts after it), one with no freeze, one whose freeze is its
   last line, one with an earlier run's freeze and restarts after it.
 - the builder's list (RX_VK_GPU_SKIP, from ps5/builder/known_gpu_hangs.txt): left out from the start, never in the ini
-  text, marked (build) in the row's line, drawn again by the row's Enter for the run.
+  text unless a key is also on the player's list; every key matches all 64 bits only:
+  a key without bit 63 (a crash trace's from before it was kept) does not leave out the program with bit 63 set.
+- bit 63 of Program::key survives draw(), dispatch(), ps5_write_crash_trace() and last_freeze() without being cleared
+  for is_compute.
+- the GPU freeze shader row's auto-skip (skip_freeze): the program a freeze stopped on added once, not one left out
+  already (the player's or the builder's, a legacy 63-bit key among them), not none; and only a program new to the run
+  (note_drawn, new_to_run: first drawn at most kNewFrames before the freeze, not one drawn long before, not one not known).
 - zone_boost.h's probe line: written and taken back whole.
 - The sources: draws and dispatches of a skipped program left out before they are recorded, the probe after every other
-  check that leaves a dispatch out, the two Debug rows and their ini line, the watchdog writing the probe's last line when
-  the GPU stops presenting.
+  check that leaves a dispatch out, the two Debug rows and their ini line, the GPU freeze shader row an On/Off flag (on by
+  default) that never leaves out an earlier run's last freeze by itself (at a start or turned on: a PS5 whose last freeze
+  named a program every frame draws went black at every start), the first draw of each program noted, the watchdog
+  handing the program it stopped on to the renderer (rx_vk_gpu_freeze_caught, only with the row on and the program new
+  to the run, saved at once) and writing the probe's last line when the GPU stops presenting.
 
     python -I -B tests/test_gpu_skip.py [--cxx g++]
 """
 import argparse
+import re
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from srccut import between, block
 
 RUN_ALL_ARGS = ["--cxx", "{cxx}"]
 
@@ -40,6 +54,7 @@ PROGRAM = r'''
 #include "gpu_skip.h"
 #include <cassert>
 #include <cstdio>
+#include <fcntl.h>
 #include <string>
 
 static std::string text_of(const char* path) {
@@ -52,13 +67,49 @@ static std::string text_of(const char* path) {
     return t;
 }
 
+struct FakeProgram { uint64_t key; mutable std::atomic<bool> seen_noted{false}; };
+#define logf(...) ((void)0)
+
+static void fake_draw(const FakeProgram* cp) {
+    const int64_t presents_now = __atomic_load_n(&g_last_present_seen, __ATOMIC_RELAXED);
+@DRAW_RECORD@
+}
+
+static void fake_dispatch(const FakeProgram* cp) {
+@DISP_RECORD@
+}
+
+#undef logf
+
+static const char* const trace_paths[2] = {"fake0", "fake1"};
+static std::string captured_trace;
+#ifndef O_SYNC
+#define O_SYNC 0
+#endif
+static int fake_open(const char*, int, int) { return 42; }
+static ssize_t fake_write(int, const void* buf, size_t n) {
+    captured_trace.append(static_cast<const char*>(buf), n);
+    return static_cast<ssize_t>(n);
+}
+static int fake_close(int) { return 0; }
+#define open fake_open
+#define write fake_write
+#define close fake_close
+#define hos_ps5_klog_now(...) ((void)0)
+@WRITE_CRASH_TRACE@
+#undef open
+#undef write
+#undef close
+#undef hos_ps5_klog_now
+
 int main(int argc, char** argv) {
     // the builder's list, from the environment (the check runs with RX_VK_GPU_SKIP set: main's caller)
     assert(gpu_skip::from_build().size() == 2);   // (a short key and a repeat passed over)
     assert(gpu_skip::contains(0x1111111111111111ull) && gpu_skip::contains(0x2222222222222222ull));
-    assert(gpu_skip::from_build_has(0x1111111111111111ull) && gpu_skip::total() == 2);
+    assert(gpu_skip::from_build_has(0x1111111111111111ull));
+    // all 64 bits: a key without bit 63 does not leave out the program with it (one every frame may need)
+    assert(!gpu_skip::contains(0x9111111111111111ull) && !gpu_skip::from_build_has(0x9111111111111111ull));
     assert(gpu_skip::to_text().empty());   // (not the player's: never written to the ini)
-    assert(gpu_skip::describe() == "1111111111111111 (build), 2222222222222222 (build)");
     // the player's list
     assert(!gpu_skip::contains(0x53fcaee4dc45c6eeull));
     assert(gpu_skip::add(0x53fcaee4dc45c6eeull));
@@ -67,14 +118,11 @@ int main(int argc, char** argv) {
     assert(gpu_skip::contains(0x53fcaee4dc45c6eeull) && !gpu_skip::contains(0x53fcaee4dc45c6efull));
     assert(gpu_skip::add(0x0123456789abcdefull));
     assert(gpu_skip::to_text() == "53fcaee4dc45c6ee,0123456789abcdef");
-    assert(gpu_skip::total() == 4);
-    assert(gpu_skip::describe() ==
-           "53fcaee4dc45c6ee, 0123456789abcdef, 1111111111111111 (build), 2222222222222222 (build)");
-    assert(gpu_skip::add(0x1111111111111111ull) && gpu_skip::total() == 4);   // (a builder's key the player adds: counted once)
-    assert(gpu_skip::describe() == "53fcaee4dc45c6ee, 0123456789abcdef, 1111111111111111, 2222222222222222 (build)");
+    assert(gpu_skip::add(0x1111111111111111ull));   // (a builder's key also on the player's list)
+    assert(gpu_skip::to_text() == "53fcaee4dc45c6ee,0123456789abcdef,1111111111111111");
     gpu_skip::clear();
     assert(gpu_skip::count.load() == 0 && !gpu_skip::contains(0x53fcaee4dc45c6eeull) && gpu_skip::to_text().empty());
-    assert(gpu_skip::contains(0x1111111111111111ull) && gpu_skip::total() == 2);   // (the player's list only)
+    assert(gpu_skip::contains(0x1111111111111111ull) && gpu_skip::contains(0x2222222222222222ull));
     for (uint64_t k = 1; k <= gpu_skip::kMax; k++) assert(gpu_skip::add(k));
     assert(!gpu_skip::add(1000));   // (full)
     // the ini's text: keys of 16 hex digits; a short one, a long one and words passed over
@@ -82,11 +130,54 @@ int main(int argc, char** argv) {
     assert(gpu_skip::to_text() == "53fcaee4dc45c6ee,23677364611b9855");
     gpu_skip::from_text("");
     assert(gpu_skip::count.load() == 0);
-    // the row's Enter: every one drawn again, the builder's for this run
-    gpu_skip::add(0x53fcaee4dc45c6eeull);
-    gpu_skip::restore_all();
-    assert(!gpu_skip::contains(0x53fcaee4dc45c6eeull) && !gpu_skip::contains(0x1111111111111111ull));
-    assert(gpu_skip::total() == 0 && gpu_skip::describe().empty() && gpu_skip::to_text().empty());
+    // a full 64-bit key with bit 63 set matches only itself, not the bit-63-clear key
+    assert(gpu_skip::add(0x8ba2f076e4a94acfull));
+    assert(gpu_skip::contains(0x8ba2f076e4a94acfull) && !gpu_skip::contains(0x0ba2f076e4a94acfull));
+    gpu_skip::clear();
+    // bit 63 of Program::key survives draw(), dispatch(), ps5_write_crash_trace() and last_freeze()
+    {
+        const FakeProgram skipped_gfx{0x1111111111111111ull};
+        fake_draw(&skipped_gfx);
+        assert(__atomic_load_n(&g_last_gfx_key, __ATOMIC_RELAXED) == 0);   // (left out: RX_VK_GPU_SKIP=1111...)
+        const FakeProgram twin_gfx{0x9111111111111111ull};
+        fake_draw(&twin_gfx);
+        assert(__atomic_load_n(&g_last_gfx_key, __ATOMIC_RELAXED) == 0x9111111111111111ull);   // (bit 63 set: drawn)
+        const FakeProgram gfx{0xb7914ae65792d0c8ull};
+        fake_draw(&gfx);
+        captured_trace.clear();
+        ps5_write_crash_trace("GPU_FREEZE_2S", 1969);
+        assert(captured_trace.find("last_gfx=b7914ae65792d0c8") != std::string::npos);
+        gpu_skip::Freeze lf = gpu_skip::last_freeze(captured_trace);
+        assert(lf.found && lf.key == 0xb7914ae65792d0c8ull && !lf.compute);
+        const FakeProgram cs{0x8ba2f076e4a94acfull};
+        fake_dispatch(&cs);
+        captured_trace.clear();
+        ps5_write_crash_trace("GPU_FREEZE_2S", 1969);
+        assert(captured_trace.find("last_cs=8ba2f076e4a94acf") != std::string::npos);
+        lf = gpu_skip::last_freeze(captured_trace);
+        assert(lf.found && lf.key == 0x8ba2f076e4a94acfull && lf.compute);
+    }
+    // the GPU freeze shader row on: the program a freeze stopped on, added once
+    assert(!gpu_skip::skip_freeze(0));                        // (no program drawn yet)
+    assert(!gpu_skip::skip_freeze(0x1111111111111111ull));    // (the builder's: left out already)
+    assert(gpu_skip::skip_freeze(0xb7914ae65792d0c8ull));
+    assert(!gpu_skip::skip_freeze(0xb7914ae65792d0c8ull));    // (once)
+    assert(gpu_skip::contains(0xb7914ae65792d0c8ull) && gpu_skip::to_text() == "b7914ae65792d0c8");
+    gpu_skip::clear();
+    // only a program new to the run: first drawn at most kNewFrames before the freeze (the draw and the dispatch above noted
+    // theirs, at frame 0)
+    assert(gpu_skip::drawn_since(0xb7914ae65792d0c8ull) == 0 && gpu_skip::drawn_since(0x8ba2f076e4a94acfull) == 0);
+    assert(gpu_skip::drawn_since(0x4ba2f076e4a94acfull) == -1 && !gpu_skip::new_to_run(0x4ba2f076e4a94acfull, 100));
+    gpu_skip::note_drawn(0xc7914ae65792d0c8ull, 40);        // (drawn from the first frames, every frame)
+    gpu_skip::note_drawn(0xc7914ae65792d0c8ull, 45000);     // (the first draw's frame stays)
+    gpu_skip::note_drawn(0x4ba2f076e4a94acfull, 44900);     // (new in the scene the GPU stopped in)
+    assert(gpu_skip::drawn_since(0xc7914ae65792d0c8ull) == 40);
+    assert(!gpu_skip::new_to_run(0xc7914ae65792d0c8ull, 45350));
+    assert(gpu_skip::new_to_run(0x4ba2f076e4a94acfull, 45350));
+    assert(gpu_skip::new_to_run(0x4ba2f076e4a94acfull, 44900 + gpu_skip::kNewFrames));
+    assert(!gpu_skip::new_to_run(0x4ba2f076e4a94acfull, 44901 + gpu_skip::kNewFrames));
+    gpu_skip::note_drawn(0x0000000000000007ull, 0);         // (frame 0 is a frame, not none)
+    assert(gpu_skip::drawn_since(0x0000000000000007ull) == 0);
     // the last freeze: argv[1] the real trace, [2] none, [3] a freeze as the last line, [4] restarts after the freeze
     gpu_skip::Freeze f = gpu_skip::last_freeze(text_of(argv[1]));
     assert(f.found && f.key == 0x53fcaee4dc45c6eeull && f.compute && f.present == 6674);
@@ -152,22 +243,62 @@ def sources():
          "the probe does not stop first when the Shader probe row is off")
     header = (ROOT / "gpu/vk/vk_menu.h").read_text(encoding="utf-8")
     need("int shader_probe = 0;" in header, "the Shader probe row is not off by default")
-    need('{TAB_DEBUG, "Shader probe", &opts.shader_probe, 0, 1, 1, tx_onoff,' in menu, "the Debug tab has no Shader probe row")
-    # the menu
-    for name in ("GPU freeze shader", "Skipped shaders"):
-        need('{TAB_DEBUG, "%s", nullptr, 0, 0, 0, nullptr,' % name in menu, "the Debug tab has no %s row" % name)
+    # The Debug tab keeps the two toggles after Save pipeline list.
+    module = (ROOT / "gpu/vk/menu/gpu_freeze.cpp").read_text(encoding="utf-8")
+    need('menu::tab("debug")' in module, "gpu_freeze.cpp does not put its rows on the Debug tab")
+
+    def row(key):
+        at = module.index('.key = "%s"' % key)
+        end = module.find(".key = ", at + 1)
+        return module[at:end if end > 0 else len(module)]
+
+    need(re.search(r'\.label = "Shader probe",.*?\.kind = menu::Kind::Toggle,\s*\.value = &opts\.shader_probe,',
+                   row("shader_probe"), re.S), "the Debug tab has no Shader probe row")
+    need('.key = "skipped_shaders"' not in module and '.label = "Skipped shaders"' not in module,
+         "the Debug tab still has the Skipped shaders row")
+    # (GPU freeze shader: an On/Off flag, off by default; on, the last freeze's shader left out when turned on and each start)
+    need("int gpu_freeze_skip = 1;" in header, "the GPU freeze shader row is not on by default")
+    # (a file from before options_version 8 wrote its 0, the off default then, whether chosen or not: on for it too)
+    need("if (version < 8) opts.gpu_freeze_skip = 1;" in block(menu, "void menu_init()") and
+         'fprintf(f, "options_version=8\\n");' in menu, "an options file from before keeps the GPU freeze shader row off")
+    need(re.search(r'\.label = "GPU freeze shader",.*?\.kind = menu::Kind::Toggle,\s*\.value = &opts\.gpu_freeze_skip,',
+                   row("gpu_freeze_shader"), re.S), "the Debug tab's GPU freeze shader row is not an On/Off flag")
+    # (an earlier run's last freeze is never left out by itself, at a start or turned on: it names the program last drawn,
+    # which may be one every frame draws; the screen then went black at every start)
+    need("skip_freeze(f.key)" not in menu and "freeze_skip_suspect" not in menu,
+         "an earlier run's last freeze is left out at a start or when the row is turned on")
+    caught = block(menu, 'extern "C" int rx_vk_gpu_freeze_caught(uint64_t key)')
+    # (saved at once: menu_tick's thread may be the one waiting on the stopped GPU, and the game may end before it runs)
+    need(caught.index("if (!mkwvk::opts.gpu_freeze_skip || !key) return 0;") < caught.index("gpu_skip::new_to_run(key, now)") <
+         caught.index("if (!gpu_skip::skip_freeze(key)) return 0;") < caught.index("mkwvk::save();"),
+         "the watchdog's freeze leaves a shader out without the row on, one not new to the run, or is not saved at once")
+    draw_src = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
+    need(draw_src.count("if (!cp->seen_noted.exchange(true, std::memory_order_relaxed))") == 2 and
+         draw_src.count("gpu_skip::note_drawn(cp->key,") == 2, "a draw's or a dispatch's program first frame is not noted")
+    lost = block(menu, 'extern "C" int rx_vk_gpu_lost_caught(void)')
+    need("rx_vk_gpu_freeze_caught(__atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED))" in lost,
+         "a lost device does not leave out the program last drawn")
+    replay = (ROOT / "gpu/vk/vk_replay.cpp").read_text(encoding="utf-8")
+    dl = block(replay, "[[noreturn]] void device_lost(const char* why)")
+    need(dl.index("rx_vk_gpu_lost_caught();") < dl.index("replay_fatal("),
+         "a lost device, or the hang watch, ends the game before the program it stopped on is left out and saved")
     need('mine |= key == "gpu_skip";' in menu and 'fprintf(f, "gpu_skip=%s\\n", gpu_skip::to_text().c_str());' in menu and
          'if (!strcmp(line, "gpu_skip")) gpu_skip::from_text(eq + 1);' in menu, "gpu_skip= is not kept, written and read")
-    press = menu[menu.index("else if (press[7] && is_freeze_row(r))"):]
-    press = press[:press.index("else if (press[7] && &r == &rows[kBugReportRow])")]
-    need("!gpu_skip::contains(key) && gpu_skip::add(key)" in press and "gpu_skip::restore_all()" in press and
-         press.count("save()") == 2, "Enter on the rows does not skip, restore (the builder's too) and save")
-    need("gpu_skip::total()" in body(menu, "std::string skipped_cell(") and "gpu_skip::describe()" in body(menu, "const char* freeze_hint("),
-         "the Skipped shaders row does not count and list the builder's too")
+    need(".on_activate" not in row("gpu_freeze_shader"), "the GPU freeze shader row is a flag: A or Enter turns it, not a Skip of its own")
     # the watchdog
     freeze = ps5[ps5.index('ps5_write_crash_trace("GPU_FREEZE_2S", room >> 20);'):]
     freeze = freeze[:freeze.index("zone_boost_update_mem(")]
     need("zone_probe_take(" in freeze and "hos_ps5_trace_note(probe)" in freeze, "a freeze does not write the probe's last line")
+    need(freeze.index("rx_vk_gpu_freeze_caught(key)") < freeze.index("hos_ps5_bug_report("),
+         "a freeze does not hand the program it stopped on to the renderer before the bug report")
+    # (the program the GPU runs, from the buffer markers, when they are on; else the one the CPU recorded last)
+    need("const uint64_t key = running ? running : __atomic_load_n(&g_last_draw_key, __ATOMIC_RELAXED);" in freeze and
+         freeze.index("rx_vk_gpu_running_program(marks + 16") < freeze.index("rx_vk_gpu_freeze_caught(key)") and
+         "hos_ps5_trace_note(marks);" in freeze, "the freeze's program is not the one the markers name, or the markers are not written")
+    draw = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
+    running = block(draw, 'extern "C" uint64_t rx_vk_gpu_running_program(char* line, size_t cap)')
+    need("if (!marker_words) return 0;" in running and "return program && last_done != n ? k.prog : 0;" in running,
+         "the markers name a program with none set, one past them all, or an upload")
     need("const char *hos_ps5_trace_path(void)" in ps5 and "void hos_ps5_trace_note(const char *line)" in ps5,
          "the host gives no trace path or note")
 
@@ -179,7 +310,18 @@ def main():
     sources()
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        (tmp / "t.cpp").write_text(PROGRAM, encoding="utf-8")
+        draw_src = (ROOT / "gpu/vk/vk_draw.cpp").read_text(encoding="utf-8")
+        ps5_src = (ROOT / "host/ps5/win32_ps5.c").read_text(encoding="utf-8")
+        draw_fn = block(draw_src, "void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d)")
+        draw_rec = between(draw_fn, "if (gpu_skip::contains(cp->key)) {", "uint64_t gfx_s0 = 0ULL", unique=False)
+        disp_fn = block(draw_src, "void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect)")
+        disp_rec = between(disp_fn, "if (gpu_skip::contains(cp->key)) {", "{   // (longshot, RX_VK_SKIP_PROG=")
+        trace_fn = block(ps5_src, "static void ps5_write_crash_trace(const char *reason, uint64_t room_mb)")
+        prog = (PROGRAM
+                .replace("@DRAW_RECORD@", draw_rec)
+                .replace("@DISP_RECORD@", disp_rec)
+                .replace("@WRITE_CRASH_TRACE@", trace_fn))
+        (tmp / "t.cpp").write_text(prog, encoding="utf-8")
         (tmp / "real.txt").write_text(TRACE, encoding="utf-8")
         (tmp / "none.txt").write_text(BOOT + "\n" + BOOT + "\n", encoding="utf-8")
         lines = TRACE.splitlines()
