@@ -58,15 +58,16 @@ def main():
     tex = (ROOT / "gpu/vk/vk_texture.cpp").read_text(encoding="utf-8")
     for make, image in (("bool bc_scratch_make() {", "bc_scratch"), ("bool bc_scratch2_make() {", "bc_scratch2")):
         body = block(tex, make)
-        need("ii.arrayLayers = bc_layers();" in body and "0, 1, 0, bc_layers()};" in body and "kBcLayers" not in body,
+        layers = "bc_layers()" if image == "bc_scratch" else "bc_resize_layers()"
+        need(f"ii.arrayLayers = {layers};" in body and f"0, 1, 0, {layers}}};" in body and "kBcLayers" not in body,
              image + " is made with more layers than a run uses")
     need("* bc_layers() * 16;" in block(tex, "bool bc_scratch_make() {"), "the scratch's output buffer is sized for more layers than a run")
     layout = block(tex, "bool bc_scratch_layout(")
-    need(layout.count("0, 1, 0, bc_layers()};") == 2 and "kBcLayers" not in layout, "a scratch's first layout names layers it does not have")
+    need("0, 1, 0, bc_layers()};" in layout and "0, 1, 0, bc_resize_layers()};" in layout and "kBcLayers" not in layout, "a scratch's first layout names layers it does not have")
     upload = block(tex, "bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {")
     need("tex.bc ? bc_run" in upload and "small ? bc_small_layers() : bc_layers()" in upload and "k1 - k0 < run" in upload, "an upload's run is not the scratch's layers")
     copy = block(tex, "bool texture_copy_into_bc(")
-    need("l0 += bc_layers()" in copy and "std::min(bc_layers(), layers - l0)" in copy and "kBcLayers" not in copy,
+    need("dst->bc_resized ? bc_resize_layers() : bc_layers()" in copy and "l0 += batch" in copy and "std::min(batch, layers - l0)" in copy and "kBcLayers" not in copy,
          "a copy into a BC3 texture writes scratch layers that are not there")
     with tempfile.TemporaryDirectory(prefix="bc-layers-") as temp:
         (Path(temp) / "bc_layers.inc").write_text(block(tex, "uint32_t bc_layers() {"), encoding="utf-8")

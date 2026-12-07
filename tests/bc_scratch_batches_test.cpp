@@ -33,6 +33,8 @@ struct Texture {
 constexpr uint32_t kBcDim = 2048;
 static uint32_t capacity = 1;
 uint32_t bc_layers() { return capacity; }
+static bool upscale = false;
+uint32_t bc_resize_layers() { return upscale ? 1 : bc_layers(); }
 static int dummy;
 static VkImage bc_scratch = &dummy;
 bool bc_ready() { return true; }
@@ -61,10 +63,10 @@ void bc_encode_resized(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, 
 /* COPY */
 
 /// upload_astc_gpu()'s runs over the layers it stages (dirty ones, in order): (index of the run's first, its count)
-static std::vector<std::pair<size_t, uint32_t>> upload_runs(const std::vector<uint32_t>& layers) {
+static std::vector<std::pair<size_t, uint32_t>> upload_runs(const std::vector<uint32_t>& layers, bool resized = false) {
     std::vector<std::pair<size_t, uint32_t>> out;
     for (size_t k0 = 0; k0 < layers.size();) {
-        struct { bool bc = true; uint32_t layers = 0; } tex;
+        struct { bool bc, bc_resized; uint32_t layers; } tex{true, resized, 0};
         const bool all = false, repack = false;
         const size_t max_layers = layers.size();
         const uint32_t bc_run = bc_layers();   // (the scratch the level's runs go through: capacity stands for either)
@@ -126,6 +128,9 @@ int main() {
     check(upload_runs(dirty) == Runs{{0, 3}, {3, 2}, {5, 1}}, "into an 8-layer scratch: the gaps alone end the runs");
     capacity = 4;
     check(upload_runs({7, 8, 9, 10, 11, 12, 13, 14, 15}) == Runs{{0, 4}, {4, 4}, {8, 1}}, "9 layers in a row into a 4-layer scratch: 4, 4 and 1");
+    upscale = true;
+    check(copy_ok(4, 3, true, {1, 1, 1}), "an enlarged image uses one resize layer per copy");
+    check(upload_runs({1, 2, 3}, true) == Runs{{0, 1}, {1, 1}, {2, 1}}, "one enlarged upload layer per run");
     if (failures) return 1;
     std::printf("PASS: no run is larger than the scratch, and a larger request comes out whole\n");
     return 0;

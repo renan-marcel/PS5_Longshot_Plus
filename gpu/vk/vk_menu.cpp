@@ -39,6 +39,7 @@
 #include "vk_menu.h"
 #include "zone_boost.h"   // (longshot: g_last_draw_key, g_last_present_seen: the GPU freeze shader row)
 #include "../../host/hos_atomic_file.h"
+#include "ps5_texture_scale.h"
 #include "vk_menu_hit.h"
 #include "amiibo_catalogue.h"   // (the Amiibo tab: the figures, their pictures)
 #include "vk_fps.h"    // (the FPS counter's levels and numbers)
@@ -1129,6 +1130,7 @@ void save() {
             mine |= key == "mesh_shaders";
             // (and the VRAM budget row's, removed: one rule by the card, texture_budget.h and mirror_budget.h)
             mine |= key == "vram_budget";
+            mine |= key == "texture_size";  // the old absolute limit is replaced by texture_scale
             mine |= key == "gpu_device_id";   // (the GPU device row's card: written below)
             mine |= key == "gpu_skip";        // (the saved list from the GPU freeze watchdog: written below)
             mine |= key == "amiibo_figure_id";   // (the Amiibo tab's figure, by its ID: written below)
@@ -4630,6 +4632,9 @@ void startup_screen(const StartupView* view) {
 }
 
 static bool first_start = false;   // (menu_init: no options file yet. menu_first_start_for_gpu picks the preset for the card)
+static int active_texture_scale = 100;
+int menu_ps5_texture_scale() { return active_texture_scale; }
+
 void menu_init() {
     static bool done;
     if (done) return;
@@ -4691,6 +4696,7 @@ void menu_init() {
                         toggle_set(i, end != eq + 1 && !*end && value == 1);
                     }
 #ifdef __PROSPERO__   // (a file's Auto, the row's value before it had the console's generators: the network's, as it was)
+            if (!strcmp(line, "texture_scale")) opts.ps5_texture_scale = ps5_texture_scale::setting(opts.ps5_texture_scale);
             if (!strcmp(line, "frame_generation_by") && atoi(eq + 1) < fg_by::kLeast) opts.framegen_by = fg_by::kDefault;
             if (!strcmp(line, "frame_generation_by")) opts.framegen_by = fg_by::known(opts.framegen_by);   // (a 2: fg_by.h)
 #endif
@@ -4841,6 +4847,9 @@ void menu_init() {
     dlss5_publish();
     fsr4_set_model(opts.fsr4_model ? FSR4_MODEL_LITE : FSR4_MODEL_AUTO);
     outputs_sync();   // (the Aspect ratio follows the size read)
+#ifdef __PROSPERO__
+    active_texture_scale = opts.ps5_texture_scale;
+#endif
     restart_init();   // (what this run started with: the rows that take a restart differ from it once changed)
     amiibo_restore();   // (longshot: the saved figure, by its ID; then the host told the switches and the figure)
     amiibo_tick();

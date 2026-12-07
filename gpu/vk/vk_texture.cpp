@@ -69,6 +69,7 @@
 #include "bc_levels.h"
 #include "astc_bc_policy.h"
 #include "astc_reuse.h"
+#include "ps5_texture_scale.h"
 #include "drawn_writeback.h"
 #include "vram_compact.h"
 #include "commit_room.h"
@@ -104,7 +105,7 @@ namespace mkwvk {
 /// (longshot) The Memory margin row (opts.ps5_memory): what it moves the reserves by. Safe keeps 400 MB more for the game,
 /// Performance 300 MB less (vk_vma.cpp moves the renderer's own the same way)
 /// (longshot) A PS5 Pro (its profile's renderer of 3200 MB and up): a base PS5's kernel panicked out of memory, and a panic
-/// restores that console to its factory state, so the rows' riskier choices (1024 textures, Performance) are the Pro's only
+/// restores that console to its factory state, so Performance memory margin is a Pro-only choice
 bool ps5_is_pro() {
     static const bool pro = getenv("HOS_PS5_RENDER_MB") && atoi(getenv("HOS_PS5_RENDER_MB")) >= 3200;
     return pro;
@@ -119,14 +120,9 @@ uint64_t ps5_tex_reserve() {   // (vk_vma.cpp asks too)
 }
 static std::atomic<uint64_t> ps5_pressed_n{0}, ps5_restored_n{0};
 // (longshot) The size by free memory (ps5_tex_tier.h): RX_VK_TEX_ROOMY_DIM, 0 (off) unless the profile sets it
-uint32_t ps5_tex_roomy_dim() {   // (the Texture size row's Auto only: its 512 and 1024 are fixed, ps5_row_low)
+uint32_t ps5_tex_roomy_dim() {
     static const uint32_t v = getenv("RX_VK_TEX_ROOMY_DIM") ? (uint32_t)atoi(getenv("RX_VK_TEX_ROOMY_DIM")) : 0;
-    return opts.ps5_textures ? 0 : v;
-}
-/// (longshot) The Texture size row (opts.ps5_textures): Auto keeps RX_VK_TEX_MAX_DIM (and the size by free memory over it),
-/// 512 and 1024 fix the limit
-uint32_t ps5_row_low(uint32_t low) {
-    return opts.ps5_textures == 1 ? 512u : opts.ps5_textures == 2 && ps5_is_pro() ? std::max(low, 1024u) : low;
+    return menu_ps5_texture_scale() == 0 ? v : 0;
 }
 static std::atomic<bool> ps5_roomy_state{false};
 static std::atomic<uint64_t> ps5_tier_up_n{0}, ps5_tier_down_n{0};
@@ -338,6 +334,7 @@ VkComponentSwizzle component(unsigned s) {
 }
 
 // ---- the cache ----
+constexpr uint32_t kMaterialScaleClass = 1u << 31; // a filtered binding has its own cache entry
 struct Key {
     uint64_t gpu;
     uint32_t target, width, height, depth, levels, samples, layout, cls;
@@ -989,6 +986,22 @@ uint32_t bc_layers() {
     static const uint32_t n = getenv("RX_VK_BC_LAYERS") ? std::clamp<uint32_t>((uint32_t)atoi(getenv("RX_VK_BC_LAYERS")), 1u, kBcLayers) : 1u;
     return n;
 }
+
+uint32_t bc_resize_dim() {
+#ifdef __PROSPERO__
+    if (menu_ps5_texture_scale() > 100) return 2 * kBcDim;
+#endif
+    return kBcDim;
+}
+uint32_t bc_resize_layers() {
+#ifdef __PROSPERO__
+    if (menu_ps5_texture_scale() > 100) return 1;
+#endif
+    return bc_layers();
+}
+uint64_t bc_resize_output_bytes() {
+    return uint64_t(bc_resize_dim()) * bc_resize_dim() * bc_resize_layers();
+}
 /// (longshot) RX_VK_ASTC_BC7=1: big ASTC textures as BC7 instead of BC3. Both are 8 bits a texel; BC7's mode 6 keeps
 /// the colours' gradients and alpha much better (the encoder is host_shaders/bc7_encoder.comp).
 /// (longshot) The small scratch: levels no larger than kBcSmallDim (the terrain's material arrays from their second level
@@ -1138,7 +1151,7 @@ bool bc_scratch_make() {   // (bc_mu held)
     }
     const uint64_t big_out = (uint64_t)(kBcDim / 4) * (kBcDim / 4) * bc_layers() * 16;
     const uint64_t small_out = bc_small ? (uint64_t)(bc_small_px / 4) * (bc_small_px / 4) * bc_small_layers() * 16 : 0;
-    const uint64_t out = std::max(big_out, small_out);   // (one output buffer: a run of either scratch)
+    const uint64_t out = std::max({big_out, small_out, bc_resize_output_bytes()});   // (one output buffer: a run of either scratch)
     const VkBufferUsageFlags out_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     const auto make_out = [&] {
         if (create_device_buffer(out, out_usage, bc_out, bc_out_alloc, !pool)) return true;
@@ -1239,9 +1252,9 @@ bool bc_scratch2_make() {
     VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ii.extent = {kBcDim, kBcDim, 1};
+    ii.extent = {bc_resize_dim(), bc_resize_dim(), 1};
     ii.mipLevels = 1;
-    ii.arrayLayers = bc_layers();
+    ii.arrayLayers = bc_resize_layers();
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     static const bool pool = env_on("RX_VK_BC_POOL");
@@ -1250,7 +1263,7 @@ bool bc_scratch2_make() {
     vi.image = bc_scratch2;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
     vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_layers()};
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_resize_layers()};
     if (vkCreateImageView(dev.device, &vi, nullptr, &bc_scratch2_view) != VK_SUCCESS) {
         destroy_image(bc_scratch2, bc_scratch2_alloc);
         bc_scratch2 = VK_NULL_HANDLE, bc_scratch2_view = VK_NULL_HANDLE;
@@ -1310,6 +1323,22 @@ void bc_encode_into(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t n, Tex
 void bc_encode_resized(VkCommandBuffer cmd, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, uint32_t n, Texture& dst,
                        uint32_t level, uint32_t layer) {
     full_barrier(cmd);
+#ifdef __PROSPERO__
+    // Linear filtering may clamp to the scratch image, beyond the decoded rectangle.
+    // Replicate its last texels so the footprint at the enlarged edge stays inside the material.
+    const bool pad_x = ow > w && w < kBcDim, pad_y = oh > h && h < kBcDim;
+    if (pad_x || pad_y) {
+        const VkImageSubresourceLayers sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n};
+        const int32_t x = static_cast<int32_t>(w), y = static_cast<int32_t>(h);
+        VkImageCopy padding[3];
+        uint32_t count = 0;
+        if (pad_x) padding[count++] = {sub, {x - 1, 0, 0}, sub, {x, 0, 0}, {1, h, 1}};
+        if (pad_y) padding[count++] = {sub, {0, y - 1, 0}, sub, {0, y, 0}, {w, 1, 1}};
+        if (pad_x && pad_y) padding[count++] = {sub, {x - 1, y - 1, 0}, sub, {x, y, 0}, {1, 1, 1}};
+        vkCmdCopyImage(cmd, bc_scratch, VK_IMAGE_LAYOUT_GENERAL, bc_scratch, VK_IMAGE_LAYOUT_GENERAL, count, padding);
+        full_barrier(cmd);
+    }
+#endif
     VkImageBlit bl{};
     bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n};
     bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n};
@@ -1338,7 +1367,7 @@ bool bc_scratch_layout(VkCommandBuffer cmd, bool resized = false) {
         b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
         b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         b.image = bc_scratch2;
-        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_layers()};
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, bc_resize_layers()};
         VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
         di.imageMemoryBarrierCount = 1;
         di.pImageMemoryBarriers = &b;
@@ -1713,7 +1742,10 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         const bool small = tex.bc && bc_small && !tex.bc_resized && g.w <= bc_small_px && g.h <= bc_small_px &&
                            (bc_small_px == kBcSmallDim || grouped);
         // (and no longer than the upload chunk holds: RX_VK_ASTC_CHUNK_MPX set low keeps a run inside one submission)
-        const uint64_t level_texels = std::max<uint64_t>(1, (uint64_t)g.w * g.h);
+        const uint64_t source_texels = uint64_t(g.w) * g.h;
+        const uint64_t level_texels = tex.bc_resized
+            ? std::max(source_texels, uint64_t(std::max(1u, tex.width >> level)) * std::max(1u, tex.height >> level))
+            : std::max<uint64_t>(1, source_texels);
         const uint32_t bc_run = (uint32_t)std::min<uint64_t>(small ? bc_small_layers() : bc_layers(),
                                                              chunk_texels ? std::max<uint64_t>(1, chunk_texels / level_texels) : ~0ull);
         AstcPush pc{};
@@ -1729,7 +1761,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
         pc.native_tiling = 1;
         pc.srgb = astc_nvn_srgb(tex.nvn_format) ? 1u : 0u;
         for (size_t k0 = 0; k0 < layers.size();) {
-            const uint32_t run = tex.bc ? bc_run : all ? tex.layers : 1;
+            const uint32_t run = tex.bc_resized ? std::min(bc_run, bc_resize_layers()) : tex.bc ? bc_run : all ? tex.layers : 1;
             size_t k1 = k0 + 1;
             while (!repack && k1 < layers.size() && k1 - k0 < run && k1 - k0 < max_layers &&
                    layers[k1] == layers[k1 - 1] + 1) ++k1;
@@ -1770,7 +1802,7 @@ bool upload_astc_gpu(Texture& tex, uint64_t total, const Ranges* dirty) {
             }
             // Each BC3 slice run also emits 3 full barriers; a 64K-texel floor prevents hundreds of tiny tail mips
             // from packing 1,500+ dispatches into a single trailing chunk.
-            const uint64_t step_texels = std::max<uint64_t>((uint64_t)g.w * g.h * n, 65536ull);
+            const uint64_t step_texels = std::max<uint64_t>(level_texels * n, 65536ull);
             const bool chunk_full = step_texels > chunk_texels || up_astc_texels > chunk_texels - step_texels;
             if (chunk_texels && up_astc_texels && chunk_full) {
                 group_flush();   // (the scratch's layers are read before the batch goes)
@@ -3130,13 +3162,19 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     const uint32_t max_dim = std::max({x.width, x.height, x.depth});
     const uint32_t max_levels = 1 + (uint32_t)std::floor(std::log2((double)max_dim));
     x.levels = nvn_tex_is_linear(&d) ? 1 : std::clamp<uint32_t>(d.levels, 1, max_levels);
+#ifdef __PROSPERO__
+    const bool material = (key.cls & kMaterialScaleClass) != 0;
+    const auto scale = ps5_texture_scale::plan(x.width, x.height, x.levels, material ? menu_ps5_texture_scale() : 100);
+    if (material) x.skip = scale.skip;
+#endif
     {   // huge textures leave out their top levels: wider than RX_VK_TEX_MAX_DIM (default 2048) once they would take
         // 64 MB, and down to RX_VK_TEX_MAX_MB (default 1536) whatever their size (MKW's terrain material arrays are
         // 8192 x 8192 x 68 ASTC: 24 GB as RGBA8)
         const bool small_mips = low_vram_texture_mips();
         static const char* dim_env = getenv("RX_VK_TEX_MAX_DIM");
 #ifdef __PROSPERO__
-        const uint32_t max_dim_low = ps5_row_low(dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048);
+        const uint32_t max_dim_low = menu_ps5_texture_scale() == 0
+            ? (dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048) : UINT32_MAX;
 #else
         const uint32_t max_dim_low = dim_env ? (uint32_t)atoi(dim_env) : small_mips ? 1024 : 2048;
 #endif
@@ -3188,6 +3226,10 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
             const uint32_t cap = gov ? ps5_gov_cap() : room < reserve / 2 ? 32 : 128;
             const bool press = gov ? cap != 0 : room < reserve;
             while (press && x.skip + 1 < x.levels && (std::max(x.width, x.height) >> x.skip) > cap) x.skip++, x.pressed = true;
+            if (!material && menu_ps5_texture_scale() && room > reserve) {
+                // Keep the game's reserve across the allocation even when Original lifts the profile's dimension cap.
+                while (x.skip + 1 < x.levels && bytes_at(x.skip) > room - reserve) ++x.skip;
+            }
             if (x.pressed) {
                 x.pressed_cap = (uint16_t)cap;
                 const uint64_t n = ++ps5_pressed_n;
@@ -3218,6 +3260,45 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
         return nullptr;
     }
     x.samples = d.samples > 1 ? (VkSampleCountFlagBits)d.samples : VK_SAMPLE_COUNT_1_BIT;
+#ifdef __PROSPERO__
+    if (material) {
+        // The canonical image handles copies, attachments, storage and exact shader reads.
+        // If pressure or a size limit already dropped more mips, use the canonical image.
+        if (x.skip != scale.skip || x.width > kBcDim || x.height > kBcDim ||
+            scale.width > bc_resize_dim() || scale.height > bc_resize_dim() || !bc_ready()) return nullptr;
+        const uint32_t governor_cap = ps5_gov_on() ? ps5_gov_cap() : 0;
+        if (governor_cap && std::max(scale.width, scale.height) > governor_cap) return nullptr;
+        const bool resize = x.width != scale.width || x.height != scale.height;
+        const VkFormatFeatureFlags blit = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT |
+                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if (resize && (format_props(VK_FORMAT_R8G8B8A8_UNORM).optimalTilingFeatures & blit) != blit) return nullptr;
+        uint64_t bytes = 0;
+        for (uint32_t l = 0; l < scale.levels; ++l)
+            bytes += texture_level_units(scale.width >> l, scale.height >> l, 1, 4, 4) * 16 * x.layers;
+        // A full first upload also stages the retained ASTC tail of every layer.
+        const uint64_t first_mip = level_geo(x, 0).offset;
+        const uint64_t layer_bytes = x.layers > 1 ? x.L.layer_size : std::max<uint64_t>(x.L.layer_size, x.guest_size);
+        if (first_mip >= layer_bytes || (layer_bytes - first_mip) > (UINT64_MAX - bytes) / x.layers) return nullptr;
+        bytes += (layer_bytes - first_mip) * x.layers;
+        // Include scratch allocations which this first upload would bring in.
+        {
+            std::lock_guard lk(bc_mu);
+            if (!bc_have) bytes += uint64_t(kBcDim) * kBcDim * bc_layers() * 4 +
+                                   std::max(uint64_t(kBcDim) * kBcDim * bc_layers(), bc_resize_output_bytes());
+            if (resize && !bc_scratch2) bytes += uint64_t(bc_resize_dim()) * bc_resize_dim() * bc_resize_layers() * 4;
+        }
+        const uint64_t reserve = ps5_tex_reserve();
+        const uint64_t room = hos_ps5_direct_room();
+        if (room <= reserve || bytes > room - reserve) return nullptr;
+        if (!texture_size_ok(x.type, scale.width, scale.height, 1, x.layers, d.samples)) return nullptr;
+        x.width = scale.width;
+        x.height = scale.height;
+        x.levels = scale.levels;
+        x.bc = true;
+        x.bc_resized = resize;
+        x.format = bc7_enabled() ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+    } else
+#endif
     {   // (decoded ASTC as BC3: 2D, at most the scratch's size; from blocks of 6 x 6 texels up (2.25 bits a texel or
         // less: BC3's 8 keep what they have) from 2 MB as RGBA8 (RX_VK_ASTC_BC_MB), the finer ones (UI, characters)
         // only from 64 MB)
@@ -3515,6 +3596,23 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
                  o->key_layout, o->key_cls, o->nvn_format, o->d.target, o->gpu_written ? " (rendered)" : "");
         }
     }
+#ifdef __PROSPERO__
+    if (material) {
+        static unsigned logged_materials;
+        if (logged_materials++ < 32)
+            logf("vk: PS5 texture scale %d%%: %ux%u -> %ux%u, %u layers, %u mip levels",
+                 menu_ps5_texture_scale(), d.width, d.height, p->width, p->height, p->layers, p->levels);
+    } else {
+        auto [first, last] = by_gpu.equal_range(p->gpu);
+        for (auto alias = first; alias != last; ++alias) {
+            Texture* old = alias->second;
+            if ((old->key_cls & kMaterialScaleClass) && !old->scale_superseded) {
+                old->scale_superseded = true;
+                gone_note(old->id);
+            }
+        }
+    }
+#endif
     textures.emplace(key, std::move(tex));
     by_gpu.emplace(p->gpu, p);
     {
@@ -3738,19 +3836,7 @@ void burst_frame_close() {
 }
 }
 
-Texture* texture_get(const nvn_tex* t, bool for_sampling) {
-    PROF_HOT(PROF_TEXGET);
-    if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return nullptr;
-    const VkFormatInfo fi = vk_format(t->d.format);
-    if (fi.format == VK_FORMAT_UNDEFINED) {
-        static int seen[256];
-        if (t->d.format >= 0 && t->d.format < 256 && seen[t->d.format]++ < 2)
-            logf("vk: NVN format %#x has no Vulkan format: its textures are left out", t->d.format);
-        return nullptr;
-    }
-    int bw = 1, bh = 1;
-    const int bpb = nvn_block_size(t->d.format, &bw, &bh);
-    if (bpb <= 0) return nullptr;
+static Key texture_key(const nvn_tex* t, const VkFormatInfo& fi, int bpb) {
     Key k{};
     k.gpu = t->gpu;
     k.target = (uint32_t)t->d.target;
@@ -3766,6 +3852,53 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
     k.layout = nvn_tex_is_linear(&t->d) ? 0x80000000u | (t->d.stride ? t->d.stride : host->tex_linear_stride(&t->d))
                                         : t->L.tileH | t->L.tileD << 4;
     k.cls = format_class(fi.format, t->d.format, bpb, fi.astc);
+    return k;
+}
+
+#ifdef __PROSPERO__
+// Only this filtered shader binding may use a scaled upload. Give canonical users
+// precedence for mixed-use storage, including after an address is reused.
+Texture* texture_get_material(const nvn_tex* t, bool& deferred) {
+    deferred = false;
+    const int percent = menu_ps5_texture_scale();
+    if (percent == 0 || percent == 100 ||
+        (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != NVN_TEXTURE_TARGET_2D_ARRAY) ||
+        (t->d.flags & (NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_IMAGE |
+                       NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_SPARSE)) ||
+        t->d.samples > 1 || !t->gpu) return nullptr;
+    const VkFormatInfo fi = vk_format(t->d.format);
+    if (!fi.astc && !is_astc(fi.format)) return nullptr;
+    int bw = 1, bh = 1;
+    const int bpb = nvn_block_size(t->d.format, &bw, &bh);
+    if (bpb <= 0) return nullptr;
+    Key k = texture_key(t, fi, bpb);
+    k.cls |= kMaterialScaleClass;
+    const auto [first, last] = by_gpu.equal_range(t->gpu);
+    for (auto alias = first; alias != last; ++alias)
+        if (!(alias->second->key_cls & kMaterialScaleClass) || alias->second->scale_superseded) return nullptr;
+    auto it = textures.find(k);
+    Texture* tex = it != textures.end() ? it->second.get() : create(k, t, fi.format, true, bw, bh, bpb, false);
+    if (!tex) return nullptr;
+    tex = texture_touch(tex, true);
+    deferred = !tex; // Retry a budget-deferred binding without allocating its canonical twin.
+    return tex && tex->uploaded ? tex : nullptr;
+}
+#endif
+
+Texture* texture_get(const nvn_tex* t, bool for_sampling) {
+    PROF_HOT(PROF_TEXGET);
+    if (!t || !t->gpu || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return nullptr;
+    const VkFormatInfo fi = vk_format(t->d.format);
+    if (fi.format == VK_FORMAT_UNDEFINED) {
+        static int seen[256];
+        if (t->d.format >= 0 && t->d.format < 256 && seen[t->d.format]++ < 2)
+            logf("vk: NVN format %#x has no Vulkan format: its textures are left out", t->d.format);
+        return nullptr;
+    }
+    int bw = 1, bh = 1;
+    const int bpb = nvn_block_size(t->d.format, &bw, &bh);
+    if (bpb <= 0) return nullptr;
+    Key k = texture_key(t, fi, bpb);
     Texture* tex;
     auto it = textures.find(k);
     if (it == textures.end()) {
@@ -3926,6 +4059,12 @@ int64_t ahead_now_ms() {
 /// pool's mapping moves)
 bool ahead_wanted(const nvn_texdesc& d, uint64_t gpu, uint64_t size) {
     if (!gpu || gpu >= (1ull << 39) || !size) return false;
+#ifdef __PROSPERO__
+    // The first shader binding decides whether an ASTC material needs its original texel geometry.
+    const int scale = menu_ps5_texture_scale();
+    if (scale && scale != 100 && d.format >= NVN_FORMAT_RGBA_ASTC_4x4 && d.format <= NVN_FORMAT_RGBA_ASTC_12x12_SRGB)
+        return false;
+#endif
     int bw = 1, bh = 1;
     return nvn_block_size(d.format, &bw, &bh) > 0 && (bw > 1 || bh > 1);
 }
@@ -4634,8 +4773,9 @@ bool texture_copy_into_bc(VkCommandBuffer cmd, Texture* src, uint32_t src_level,
     // another size, from an ASTC 6x6 or 10x10 source, is left to the copy's other paths)
     if (!dst->bc_resized && (((w & 3) && dx + w != ow) || ((h & 3) && dy + h != oh))) return false;
     if (!bc_scratch_layout(cmd, dst->bc_resized)) return false;
-    for (uint32_t l0 = 0; l0 < layers; l0 += bc_layers()) {   // (a run is the scratch's layers: one, as an upload's)
-        const uint32_t n = std::min(bc_layers(), layers - l0);
+    const uint32_t batch = dst->bc_resized ? bc_resize_layers() : bc_layers();
+    for (uint32_t l0 = 0; l0 < layers; l0 += batch) {
+        const uint32_t n = std::min(batch, layers - l0);
         full_barrier(cmd);
         const VkImageCopy cp{{VK_IMAGE_ASPECT_COLOR_BIT, src_level, src_layer + l0, n}, {sx, sy, 0},
                              {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, n}, {0, 0, 0}, {w, h, 1}};

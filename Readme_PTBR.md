@@ -162,12 +162,14 @@ para o console base também roda no Pro, no modo do console base.
 | | PS5 / PS5 Slim (`base`) | PS5 Pro (`pro`) |
 |---|---|---|
 | Perfil do kernel (`attribute3`) | `0x140040` | `0x8540040` (CPU em frequência alta) |
-| Maior textura (`RX_VK_TEX_MAX_DIM`) | 256 texels | 1024 texels |
+| Limite de textura no modo Auto (`RX_VK_TEX_MAX_DIM`) | 256 texels | 1024 texels |
 | Orçamento do renderizador (`HOS_PS5_RENDER_MB`) | 1280 MiB | 3584 MiB |
 | Memória livre reservada ao jogo (`HOS_PS5_TEX_RESERVE_MB`) | 2048 MiB | 1600 MiB |
 | Piso de memória (`HOS_PS5_MEM_FLOOR_MB`) | 256 MiB | padrão |
 | Texturas sem uso mantidas por (`RX_VK_EVICT_MIN_UNUSED`) | 10 quadros | 60 quadros |
 | Saída padrão (Auto do menu) | 1280x720 | 1920x1080 |
+
+Em **Graphics → GPU and memory → Texture scale**, o padrão é **Original (100%)**. A escala vale após reiniciar o jogo. Materiais ASTC 2D com amostragem filtrada podem usar de 25% a 200% da largura e da altura originais, em passos de 25 pontos. Acima de 100%, o upload usa interpolação bilinear. Auto usa o perfil do console. Acesso exato a texels, alvos de renderização e limites de memória têm prioridade.
 
 Os dois perfis também ligam a arena temporária, o descarte de texturas por zona, o pool de Direct Memory e a
 devolução de páginas do heap. A lista exata é `MODELS` em [ps5/builder/pipeline.py](ps5/builder/pipeline.py). Uma

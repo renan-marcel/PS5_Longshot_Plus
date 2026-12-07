@@ -50,6 +50,9 @@ struct Texture {
     bool cube = false;        // CUBE_COMPATIBLE
     bool astc = false;        // ASTC blocks decoded into RGBA8 (block_w x block_h)
     bool bc = false;          // (and kept as BC3 or BC7: big ones, re-encoded on the GPU after decoding; vk_texture.cpp)
+#ifdef __PROSPERO__
+    bool scale_superseded = false;   // this storage later acquired a canonical image
+#endif
     bool bc_resized = false;  // (longshot-amd: its BC image is a resized copy, uneven block levels on AMD; vk_texture.cpp)
     bool pressed = false;     // (PS5: made small while memory was short, made again at its own size later; vk_texture.cpp)
     uint8_t tier = 0;         // (PS5: the size by free memory it was made at, ps5_tex_tier.h; made again at the other later)
@@ -186,9 +189,12 @@ void texture_ahead_gone(const nvn_tex* t);
 void texture_ahead_frame(int64_t draws);
 /// In a submission's recording (its uploads have their command buffer), before its commands: what the allowance lets through
 void texture_ahead_run();
+#ifdef __PROSPERO__
+Texture* texture_get_material(const nvn_tex* t, bool& deferred);
+#endif
 /// A view of it: the view's levels and layers (all when v is null), as view_type, in the view's format
 /// (attachment: one level, one layer; storage: one level, every layer, in a storage-capable format)
-enum class ViewUse { Sample, Attachment, Storage };
+enum class ViewUse { Sample, Attachment, Storage, FilteredMaterial };
 struct TextureAttachment {
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;

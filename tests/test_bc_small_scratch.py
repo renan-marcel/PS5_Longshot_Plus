@@ -88,7 +88,7 @@ def main():
     need("constexpr uint32_t kBcTinyDim = 256;" in tex and "bc_small_px = tiny ? kBcTinyDim : kBcSmallDim;" in make, "the small scratch's side isn't the card's: 1024, or a small-VRAM card's")
     need("!allocation_in_vram(bc_small_alloc)" in make, "the small scratch is kept in system memory")
     need("bc_small ? (uint64_t)(bc_small_px / 4)" in make, "the output buffer grows for a small scratch that wasn't made")
-    need("(bc_small_px / 4) * (bc_small_px / 4) * bc_small_layers() * 16" in make and "std::max(big_out, small_out)" in make,
+    need("(bc_small_px / 4) * (bc_small_px / 4) * bc_small_layers() * 16" in make and "std::max({big_out, small_out, bc_resize_output_bytes()})" in make,
          "the output buffer can't hold a small scratch's run")
     layout = block(tex, "bool bc_scratch_layout(")
     need("bs.image = bc_small;" in layout and "bc_small ? 2 : 1" in layout, "the small scratch's first layout is never set")

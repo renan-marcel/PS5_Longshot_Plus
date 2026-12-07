@@ -622,6 +622,7 @@ def build_fixture(cxx, temp):
         prod.append(block(tex, "uint64_t astc_chunk_texels("))
     prod.extend([
         block(tex, "uint32_t bc_layers() {"),
+        block(tex, "uint32_t bc_resize_layers() {"),
         between(tex, "/// (longshot-amd) scratch [0, w) x [0, h), layers [0, n), blitted",
                 "\n/// The scratch for the upload recording now:"),
         block(tex, "struct LevelGeo {") + ";",
