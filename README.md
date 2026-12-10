@@ -177,34 +177,10 @@ on the console stays until you copy a new folder over it.
 
 ## In-game menu and controls
 
-**Open the menu:** press the **touch pad click and Options together** (the Switch's − and +).
-**Move in it:** L1/R1 change tab, the D-pad picks a row and changes it, Circle confirms, Cross goes back or closes.
+Press **the touchpad and Options together** on the DualSense to open the menu. Use **L1/R1** to change tabs and the
+directional buttons to select a row or change its value. Follow the on-screen prompts to confirm or go back.
 
-Tabs: **Graphics**, **Audio**, **Gameplay**, **Controls**, **Amiibo**, **Debug** and **Mods**.
-
-| Row | On the console |
-|---|---|
-| Output resolution (Graphics) | Picks the display mode at the next start. 1280x720 is the safest on a base console |
-| Upscaler (Graphics) | AMD FSR 3.1, or FSR 4 when its files are present ([below](#optional-amd-fsr-4-lite)) |
-| Frame generation (Graphics) | On from the start, at 2x |
-| Microphone (Audio) | The DualSense's microphone, with a level meter |
-| Show clock, memory graph (Gameplay) | Optional overlays |
-| Game language (Gameplay) | *Follow the console* or a fixed language; applies after a restart |
-| GPU freeze shader, Shader probe (Debug) | On/Off: skip a shader new to the run that froze the GPU, saved at the freeze |
-
-Settings are saved in `longshot_options.ini`; delete it to go back to the defaults. DLSS, XeSS, Reflex, Anti-Lag,
-V-Sync, keyboard/mouse rows and Discord do not apply on the console.
-
-**Controls** (the DualSense of the user who started the title; the Controls tab can remap them):
-
-| Switch | DualSense |
-|---|---|
-| A / B / X / Y | Circle / Cross / Triangle / Square |
-| L, R / ZL, ZR | L1, R1 / L2, R2 |
-| − / + | Touch pad click / Options |
-| Sticks, stick clicks, D-pad | The same |
-
-Rumble works. Motion controls and the touch pad's surface are not read.
+The [settings menu guide (Português)](docs/ps5-settings.md) covers the main options and when changes take effect.
 
 ---
 
